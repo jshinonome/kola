@@ -9,15 +9,15 @@ crate-type = ["cdylib"]
 
 [dependencies]
 kola = { path = "../crates/kola" }
-pyo3 = { version = "0.29.1", features = ["chrono", "abi3-py310"] }
-thiserror = "2.0.18"
+pyo3 = { version = "0.29", features = ["chrono", "abi3-py310"] }
+thiserror = "2.0"
 pyo3-polars = { version = "0.28.0", features = [
   "dtype-categorical",
   "dtype-array",
   "dtype-full",
 ] }
 chrono = "0.4.45"
-indexmap = "2.14.0"
+indexmap = "2.14"
 
 [dependencies.polars]
 workspace = true
