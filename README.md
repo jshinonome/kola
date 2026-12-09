@@ -13,7 +13,7 @@ A [Polars](https://docs.pola.rs/) interface to kdb+/q, powered by Rust.
 ### Features
 
 - Synchronous and asynchronous queries to kdb+/q
-- Full kdb+ IPC protocol v6
+- Negotiated kdb+ IPC capabilities up to 5, including large messages with 32-bit vector counts
 - Bi-directional type mapping between Polars DataFrames and q tables
 - TLS encryption support
 - Automatic retry with exponential backoff
@@ -34,7 +34,8 @@ A [Polars](https://docs.pola.rs/) interface to kdb+/q, powered by Rust.
 pip install kola
 ```
 
-**Requirements**: Python ≥ 3.10, Polars ≥ 1.31.0, PyArrow ≥ 20.0.0
+**Requirements**: Python ≥ 3.10 and Polars ≥ 1.31.0.
+For PyArrow interoperability, install `kola[arrow]`.
 
 ## Quick Start
 

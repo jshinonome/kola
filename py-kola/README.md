@@ -11,7 +11,8 @@ A Python [Polars](https://pola-rs.github.io/polars/) interface to kdb+/q, powere
 pip install kola
 ```
 
-**Requirements**: Python ≥ 3.10, Polars ≥ 1.31.0, PyArrow ≥ 20.0.0
+**Requirements**: Python ≥ 3.10 and Polars ≥ 1.31.0.
+For PyArrow interoperability, install `kola[arrow]`.
 
 ## Quick Start
 
@@ -33,15 +34,22 @@ conn = kola.Q('localhost', 1800, enable_tls=True, retries=3, timeout=30)
 
 **Parameters**:
 
-| Parameter    | Type   | Default | Description                                        |
-| ------------ | ------ | ------- | -------------------------------------------------- |
-| `host`       | `str`  |         | Hostname of the q process                          |
-| `port`       | `int`  |         | Port of the q process                              |
-| `user`       | `str`  | `""`    | Username (defaults to OS login user)               |
-| `passwd`     | `str`  | `""`    | Password                                           |
-| `enable_tls` | `bool` | `False` | Enable TLS encryption                              |
-| `retries`    | `int`  | `0`     | Number of retries with exponential backoff          |
-| `timeout`    | `int`  | `0`     | Connection timeout in seconds (0 = no timeout)     |
+| Parameter           | Type   | Default     | Description                                                                               |
+| ------------------- | ------ | ----------- | ----------------------------------------------------------------------------------------- |
+| `host`              | `str`  |             | Hostname of the q process                                                                 |
+| `port`              | `int`  |             | Port of the q process                                                                     |
+| `user`              | `str`  | `""`        | Username (defaults to OS login user)                                                      |
+| `passwd`            | `str`  | `""`        | Password                                                                                  |
+| `enable_tls`        | `bool` | `False`     | Enable TLS encryption                                                                     |
+| `retries`           | `int`  | `0`         | Additional connection or receive attempts with exponential backoff                        |
+| `timeout`           | `int`  | `0`         | Connection timeout in seconds (0 = no timeout)                                            |
+| `max_message_bytes` | `int`  | `268435456` | Limit in bytes for a received IPC frame, its decompressed size, and queued async messages |
+
+Connection retries happen before sending queries. A query is submitted once, even if its reply is lost.
+
+The default receive limit is 256 MiB. Increase it for connections that return
+larger results. Async messages received during a sync call are queued for
+`receive()` in arrival order, up to 1,024 messages within the same byte limit.
 
 ### Connect / Disconnect
 
@@ -215,24 +223,24 @@ except KolaError:
 
 `kola.QType` provides Polars dtype aliases for q types, useful when constructing `pl.Series` for functional queries.
 
-| QType       | Polars dtype          |
-| ----------- | --------------------- |
-| `Boolean`   | `pl.Boolean`          |
-| `Guid`      | `pl.Array(pl.Binary, 16)` |
-| `Byte`      | `pl.UInt8`            |
-| `Short`     | `pl.Int16`            |
-| `Int`       | `pl.Int32`            |
-| `Long`      | `pl.Int64`            |
-| `Real`      | `pl.Float32`          |
-| `Float`     | `pl.Float64`          |
-| `Char`      | `pl.UInt8`            |
-| `String`    | `pl.Utf8`             |
-| `Symbol`    | `pl.Categorical`      |
-| `Timestamp` | `pl.Datetime("ns")`   |
-| `Date`      | `pl.Date`             |
-| `Datetime`  | `pl.Datetime("ms")`   |
-| `Timespan`  | `pl.Duration("ns")`   |
-| `Time`      | `pl.Time`             |
+| QType       | Polars dtype                     |
+| ----------- | -------------------------------- |
+| `Boolean`   | `pl.Boolean`                     |
+| `Guid`      | `pl.Binary` (16 bytes per value) |
+| `Byte`      | `pl.UInt8`                       |
+| `Short`     | `pl.Int16`                       |
+| `Int`       | `pl.Int32`                       |
+| `Long`      | `pl.Int64`                       |
+| `Real`      | `pl.Float32`                     |
+| `Float`     | `pl.Float64`                     |
+| `Char`      | `pl.UInt8`                       |
+| `String`    | `pl.Utf8`                        |
+| `Symbol`    | `pl.Categorical`                 |
+| `Timestamp` | `pl.Datetime("ns")`              |
+| `Date`      | `pl.Date`                        |
+| `Datetime`  | `pl.Datetime("ms")`              |
+| `Timespan`  | `pl.Duration("ns")`              |
+| `Time`      | `pl.Time`                        |
 
 ## Data Type Mapping
 
@@ -240,56 +248,56 @@ except KolaError:
 
 #### Atom
 
-| q type      | n   | size | Python type  | Note                        |
-| ----------- | --- | ---- | ------------ | --------------------------- |
-| `boolean`   | 1   | 1    | `bool`       |                             |
-| `guid`      | 2   | 16   | `str`        |                             |
-| `byte`      | 4   | 1    | `int`        |                             |
-| `short`     | 5   | 2    | `int`        |                             |
-| `int`       | 6   | 4    | `int`        |                             |
-| `long`      | 7   | 8    | `int`        |                             |
-| `real`      | 8   | 4    | `float`      |                             |
-| `float`     | 9   | 8    | `float`      |                             |
-| `char`      | 10  | 1    | `str`        |                             |
-| `string`    | 10  | 1    | `str`        |                             |
-| `symbol`    | 11  | \*   | `str`        |                             |
-| `timestamp` | 12  | 8    | `datetime`   |                             |
-| `month`     | 13  | 4    | `-`          |                             |
-| `date`      | 14  | 4    | `date`       | 0001.01.01 - 9999.12.31     |
-| `datetime`  | 15  | 8    | `datetime`   |                             |
-| `timespan`  | 16  | 8    | `timedelta`  |                             |
-| `minute`    | 17  | 4    | `time`       | 00:00 - 23:59               |
-| `second`    | 18  | 4    | `time`       | 00:00:00 - 23:59:59         |
-| `time`      | 19  | 4    | `time`       | 00:00:00.000 - 23:59:59.999 |
+| q type      | n   | size | Python type | Note                        |
+| ----------- | --- | ---- | ----------- | --------------------------- |
+| `boolean`   | 1   | 1    | `bool`      |                             |
+| `guid`      | 2   | 16   | `str`       |                             |
+| `byte`      | 4   | 1    | `int`       |                             |
+| `short`     | 5   | 2    | `int`       |                             |
+| `int`       | 6   | 4    | `int`       |                             |
+| `long`      | 7   | 8    | `int`       |                             |
+| `real`      | 8   | 4    | `float`     |                             |
+| `float`     | 9   | 8    | `float`     |                             |
+| `char`      | 10  | 1    | `str`       |                             |
+| `string`    | 10  | 1    | `str`       |                             |
+| `symbol`    | 11  | \*   | `str`       |                             |
+| `timestamp` | 12  | 8    | `datetime`  |                             |
+| `month`     | 13  | 4    | `-`         |                             |
+| `date`      | 14  | 4    | `date`      | 0001.01.01 - 9999.12.31     |
+| `datetime`  | 15  | 8    | `datetime`  |                             |
+| `timespan`  | 16  | 8    | `timedelta` |                             |
+| `minute`    | 17  | 4    | `time`      | 00:00 - 23:59               |
+| `second`    | 18  | 4    | `time`      | 00:00:00 - 23:59:59         |
+| `time`      | 19  | 4    | `time`      | 00:00:00.000 - 23:59:59.999 |
 
 #### List / Table
 
-| q type           | n   | size | Polars dtype               |
-| ---------------- | --- | ---- | -------------------------- |
-| `boolean list`   | 1   | 1    | `pl.Boolean`               |
-| `guid list`      | 2   | 16   | `pl.Array(pl.Binary, 16)`  |
-| `byte list`      | 4   | 1    | `pl.UInt8`                 |
-| `short list`     | 5   | 2    | `pl.Int16`                 |
-| `int list`       | 6   | 4    | `pl.Int32`                 |
-| `long list`      | 7   | 8    | `pl.Int64`                 |
-| `real list`      | 8   | 4    | `pl.Float32`               |
-| `float list`     | 9   | 8    | `pl.Float64`               |
-| `char list`      | 10  | 1    | `pl.Utf8`                  |
-| `string list`    | 10  | 1    | `pl.Utf8`                  |
-| `symbol list`    | 11  | \*   | `pl.Categorical`           |
-| `timestamp list` | 12  | 8    | `pl.Datetime("ns")`        |
-| `month list`     | 13  | 4    | `-`                        |
-| `date list`      | 14  | 4    | `pl.Date`                  |
-| `datetime list`  | 15  | 8    | `pl.Datetime("ms")`        |
-| `timespan list`  | 16  | 8    | `pl.Duration("ns")`        |
-| `minute list`    | 17  | 4    | `pl.Time`                  |
-| `second list`    | 18  | 4    | `pl.Time`                  |
-| `time list`      | 19  | 4    | `pl.Time`                  |
-| `table`          | 98  | \*   | `pl.DataFrame`             |
-| `dictionary`     | 99  | \*   | `-`                        |
-| `keyed table`    | 99  | \*   | `pl.DataFrame`             |
+| q type           | n   | size | Polars dtype                     |
+| ---------------- | --- | ---- | -------------------------------- |
+| `boolean list`   | 1   | 1    | `pl.Boolean`                     |
+| `guid list`      | 2   | 16   | `pl.Binary` (16 bytes per value) |
+| `byte list`      | 4   | 1    | `pl.UInt8`                       |
+| `short list`     | 5   | 2    | `pl.Int16`                       |
+| `int list`       | 6   | 4    | `pl.Int32`                       |
+| `long list`      | 7   | 8    | `pl.Int64`                       |
+| `real list`      | 8   | 4    | `pl.Float32`                     |
+| `float list`     | 9   | 8    | `pl.Float64`                     |
+| `char list`      | 10  | 1    | `pl.Utf8`                        |
+| `string list`    | 10  | 1    | `pl.Utf8`                        |
+| `symbol list`    | 11  | \*   | `pl.Categorical`                 |
+| `timestamp list` | 12  | 8    | `pl.Datetime("ns")`              |
+| `month list`     | 13  | 4    | `-`                              |
+| `date list`      | 14  | 4    | `pl.Date`                        |
+| `datetime list`  | 15  | 8    | `pl.Datetime("ms")`              |
+| `timespan list`  | 16  | 8    | `pl.Duration("ns")`              |
+| `minute list`    | 17  | 4    | `pl.Time`                        |
+| `second list`    | 18  | 4    | `pl.Time`                        |
+| `time list`      | 19  | 4    | `pl.Time`                        |
+| `table`          | 98  | \*   | `pl.DataFrame`                   |
+| `dictionary`     | 99  | \*   | `-`                              |
+| `keyed table`    | 99  | \*   | `pl.DataFrame`                   |
 
-> Guid is deserialized as a 16-byte fixed binary array. Use `.hex()` to convert to string if needed:
+> GUIDs are represented as binary values containing 16 bytes each. Use `.hex()` to convert to string if needed:
 >
 > ```python
 > df.with_columns(pl.col("uuid").apply(lambda u: u.hex()))
@@ -303,38 +311,38 @@ except KolaError:
 
 #### Basic Data Type
 
-| Python type  | q type      | Note                        |
-| ------------ | ----------- | --------------------------- |
-| `bool`       | `boolean`   |                             |
-| `int`        | `long`      |                             |
-| `float`      | `float`     |                             |
-| `str`        | `symbol`    |                             |
-| `bytes`      | `string`    |                             |
-| `datetime`   | `timestamp` |                             |
-| `date`       | `date`      | 0001.01.01 - 9999.12.31     |
-| `timedelta`  | `timespan`  |                             |
-| `time`       | `time`      | 00:00:00.000 - 23:59:59.999 |
+| Python type | q type      | Note                                |
+| ----------- | ----------- | ----------------------------------- |
+| `bool`      | `boolean`   |                                     |
+| `int`       | `long`      |                                     |
+| `float`     | `float`     |                                     |
+| `str`       | `symbol`    |                                     |
+| `bytes`     | `string`    | Raw bytes are preserved on the wire |
+| `datetime`  | `timestamp` |                                     |
+| `date`      | `date`      | 0001.01.01 - 9999.12.31             |
+| `timedelta` | `timespan`  |                                     |
+| `time`      | `time`      | 00:00:00.000 - 23:59:59.999         |
 
 #### Series, DataFrame, and Dictionary
 
-| Polars dtype               | q type    |
-| -------------------------- | --------- |
-| `dict`                     | dict      |
-| `pl.Boolean`               | boolean   |
-| `pl.Array(pl.Binary, 16)`  | guid      |
-| `pl.UInt8`                 | byte      |
-| `pl.Int16`                 | short     |
-| `pl.Int32`                 | int       |
-| `pl.Int64`                 | long      |
-| `pl.Float32`               | real      |
-| `pl.Float64`               | float     |
-| `pl.Utf8`                  | char      |
-| `pl.Categorical`           | symbol    |
-| `pl.Datetime`              | timestamp |
-| `pl.Date`                  | date      |
-| `pl.Duration`              | timespan  |
-| `pl.Time`                  | time      |
-| `pl.DataFrame`             | table     |
+| Polars dtype                     | q type    |
+| -------------------------------- | --------- |
+| `dict`                           | dict      |
+| `pl.Boolean`                     | boolean   |
+| `pl.Binary` (16 bytes per value) | guid      |
+| `pl.UInt8`                       | byte      |
+| `pl.Int16`                       | short     |
+| `pl.Int32`                       | int       |
+| `pl.Int64`                       | long      |
+| `pl.Float32`                     | real      |
+| `pl.Float64`                     | float     |
+| `pl.Utf8`                        | char      |
+| `pl.Categorical`                 | symbol    |
+| `pl.Datetime`                    | timestamp |
+| `pl.Date`                        | date      |
+| `pl.Duration`                    | timespan  |
+| `pl.Time`                        | time      |
+| `pl.DataFrame`                   | table     |
 
 > Dictionary serialization requires `str` keys.
 

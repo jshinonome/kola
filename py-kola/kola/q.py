@@ -3,15 +3,16 @@ import logging
 import os
 import socket
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
     from kola.kola import KolaConnector, KolaIOError
 
 logger = logging.getLogger("kola")
+T = TypeVar("T")
 
 
-# Q use IPC protocol version 6, which is compatible with kdb+
 class Q(object):
     def __init__(
         self,
@@ -22,6 +23,7 @@ class Q(object):
         enable_tls: bool = False,
         retries: int = 0,
         timeout: int = 0,
+        max_message_bytes: int = 256 * 1024 * 1024,
     ):
         if not user:
             try:
@@ -34,7 +36,9 @@ class Q(object):
         self.port = port
         self.user = user
         self.retries = retries
-        self.q = KolaConnector(host, port, user, passwd, enable_tls, timeout, 6)
+        self.q = KolaConnector(
+            host, port, user, passwd, enable_tls, timeout, 5, max_message_bytes
+        )
 
     def connect(self):
         self.q.connect()
@@ -42,57 +46,42 @@ class Q(object):
     def disconnect(self):
         self.q.shutdown()
 
+    def _retry_io(self, operation: Callable[[], T]) -> T:
+        attempt = 0
+        while True:
+            try:
+                return operation()
+            except KolaIOError as error:
+                if attempt >= self.retries:
+                    raise
+                delay = 2**attempt
+                logger.info(
+                    "IPC connection or receive failed (%s), retrying in %s seconds",
+                    error,
+                    delay,
+                )
+                time.sleep(delay)
+                attempt += 1
+
     def sync(self, expr: str, *args) -> Any:
-        if self.retries <= 0:
-            return self.q.sync(expr, *args)
-        else:
-            n = 0
-            # exponential backoff
-            while n < self.retries:
-                try:
-                    return self.q.sync(expr, *args)
-                except KolaIOError as e:
-                    logging.info(
-                        "Failed to sync - '%s', retrying in %s seconds", e, 2**n
-                    )
-                    time.sleep(2**n)
-                    n += 1
-                    if n == self.retries:
-                        raise (e)
+        if self.retries > 0:
+            self._retry_io(self.connect)
+        # A lost response doesn't tell us whether q executed the request.
+        return self.q.sync(expr, *args)
 
     def asyn(self, expr: str, *args):
-        if self.retries <= 0:
-            return self.q.asyn(expr, *args)
-        else:
-            n = 0
-            # exponential backoff
-            while n < self.retries:
-                try:
-                    return self.q.asyn(expr, *args)
-                except KolaIOError as e:
-                    logging.info(
-                        "Failed to async - '%s', retrying in %s seconds", e, 2**n
-                    )
-                    time.sleep(2**n)
-                    n += 1
-                    if n == self.retries:
-                        raise (e)
+        if self.retries > 0:
+            self._retry_io(self.connect)
+        return self.q.asyn(expr, *args)
 
     def receive(self) -> Any:
-        if self.retries <= 0:
+        reconnect = False
+
+        def receive_from_connection():
+            nonlocal reconnect
+            if reconnect:
+                self.connect()
+            reconnect = True
             return self.q.receive()
-        else:
-            n = 0
-            # exponential backoff
-            while n < self.retries:
-                try:
-                    return self.q.receive()
-                except KolaIOError as e:
-                    logging.info(
-                        "Failed to receive - '%s', retrying in %s seconds", e, 2**n
-                    )
-                    self.connect()
-                    time.sleep(2**n)
-                    n += 1
-                    if n == self.retries:
-                        raise (e)
+
+        return self._retry_io(receive_from_connection)

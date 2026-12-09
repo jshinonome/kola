@@ -21,7 +21,7 @@ pub enum KolaError {
     #[error("Not Connected.")]
     NotConnectedErr(),
 
-    #[error("Require 3+ version")]
+    #[error("Unsupported or invalid IPC capability")]
     VersionErr(),
 
     #[error("Not supported k type {0:?}.")]

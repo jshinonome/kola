@@ -1,14 +1,12 @@
-use std::cmp::{max, min};
-
 use crate::error::PyKolaError::{self, PythonErr};
-use chrono::{Datelike, Timelike};
+use chrono::{NaiveDate, Timelike};
 use indexmap::IndexMap;
-use kola::connector::Connector;
-use kola::types::{MsgType, Operator, K};
+use kola::connector::{Connector, DEFAULT_MAX_MESSAGE_BYTES};
+use kola::types::{MsgType, Operator, K, MAX_IPC_NESTING};
 use pyo3::exceptions::PyValueError;
 use pyo3::types::{
     PyBool, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyInt, PyList, PyString, PyTime,
-    PyTuple, PyTzInfo,
+    PyTuple,
 };
 use pyo3::{intern, prelude::*, IntoPyObjectExt};
 use pyo3_polars::{PyDataFrame, PySeries};
@@ -53,15 +51,10 @@ impl KolaConnector {
         cast_k_to_py(py, k)
     }
 
-    fn execute_async(
-        &mut self,
-        py: Python,
-        expr: &str,
-        args: Bound<PyTuple>,
-    ) -> Result<(), PyKolaError> {
+    fn execute_async(&mut self, py: Python, expr: &str, args: Bound<PyTuple>) -> PyResult<()> {
         let args = cast_to_k_vec(args)?;
-        let _ = py.detach(move || self.q.execute_async(expr, &args));
-        Ok(())
+        py.detach(move || self.q.execute_async(expr, &args))
+            .map_err(|err| PyKolaError::from(err).into())
     }
 }
 
@@ -78,24 +71,12 @@ fn cast_k_to_py(py: Python, k: K) -> PyResult<Py<PyAny>> {
         K::Char(k) => (k as char).into_py_any(py),
         K::Symbol(k) => k.into_py_any(py),
         K::String(k) => k.into_py_any(py),
-        K::DateTime(k) => {
-            if let Some(ns) = k.timestamp_nanos_opt() {
-                let datetime = PyDateTime::from_timestamp(
-                    py,
-                    ns as f64 / 1000000000.0,
-                    Some(&PyTzInfo::utc(py).unwrap()),
-                )?;
-                datetime.into_py_any(py)
-            } else {
-                Err(PythonErr("failed to get nanoseconds".to_string()).into())
-            }
-        }
+        K::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
+        K::DateTime(k) => k.into_py_any(py),
         K::Date(k) => {
-            let mut days = k.num_days_from_ce() as i64 - 719163;
-            days = min(days, 2932532);
-            days = max(days, -719162);
-            let date = PyDate::from_timestamp(py, 86400.0 * days as f64)?;
-            date.into_py_any(py)
+            const MIN_DATE: NaiveDate = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+            const MAX_DATE: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+            k.clamp(MIN_DATE, MAX_DATE).into_py_any(py)
         }
         K::Time(k) => {
             let time = PyTime::new(
@@ -108,22 +89,13 @@ fn cast_k_to_py(py: Python, k: K) -> PyResult<Py<PyAny>> {
             )?;
             time.into_py_any(py)
         }
-        K::Duration(k) => {
-            let delta = PyDelta::new(
-                py,
-                0,
-                k.num_seconds() as i32,
-                (k.num_microseconds().unwrap_or(0) % 1000000) as i32,
-                false,
-            )?;
-            delta.into_py_any(py)
-        }
+        K::Duration(k) => k.into_py_any(py),
         K::MixedList(l) => {
             let py_objects = l
                 .into_iter()
                 .map(|k| cast_k_to_py(py, k))
                 .collect::<PyResult<Vec<Py<PyAny>>>>()?;
-            PyTuple::new(py, py_objects).unwrap().into_py_any(py)
+            PyTuple::new(py, py_objects)?.into_py_any(py)
         }
         K::Series(k) => PySeries(k).into_py_any(py),
         K::DataFrame(k) => PyDataFrame(k).into_py_any(py),
@@ -146,6 +118,7 @@ fn cast_k_to_py(py: Python, k: K) -> PyResult<Py<PyAny>> {
 #[pymethods]
 impl KolaConnector {
     #[new]
+    #[pyo3(signature = (host, port, user, password, enable_tls, timeout, version, max_message_bytes = DEFAULT_MAX_MESSAGE_BYTES))]
     pub fn __init__(
         host: &str,
         port: u16,
@@ -154,10 +127,17 @@ impl KolaConnector {
         enable_tls: bool,
         timeout: u64,
         version: u8,
+        max_message_bytes: usize,
     ) -> PyResult<Self> {
-        Ok(KolaConnector::new(
-            host, port, user, password, enable_tls, timeout, version,
-        ))
+        if max_message_bytes < 9 {
+            return Err(PyValueError::new_err(
+                "max_message_bytes must be at least 9",
+            ));
+        }
+        let mut connector =
+            KolaConnector::new(host, port, user, password, enable_tls, timeout, version);
+        connector.q.max_message_bytes = max_message_bytes;
+        Ok(connector)
     }
 
     pub fn connect(&mut self, py: Python) -> Result<(), PyKolaError> {
@@ -180,12 +160,7 @@ impl KolaConnector {
     }
 
     #[pyo3(signature = (expr, *args))]
-    pub fn asyn(
-        &mut self,
-        py: Python,
-        expr: &str,
-        args: Bound<PyTuple>,
-    ) -> Result<(), PyKolaError> {
+    pub fn asyn(&mut self, py: Python, expr: &str, args: Bound<PyTuple>) -> PyResult<()> {
         self.execute_async(py, expr, args)
     }
 
@@ -195,15 +170,37 @@ impl KolaConnector {
     }
 }
 
-fn cast_to_k_vec(tuple: Bound<PyTuple>) -> Result<Vec<K>, PyKolaError> {
-    let mut vec: Vec<K> = Vec::with_capacity(tuple.len());
-    for obj in tuple.into_iter() {
-        vec.push(cast_to_k(obj).map_err(|e| PythonErr(e.to_string()))?)
-    }
-    Ok(vec)
+fn cast_to_k_vec(tuple: Bound<PyTuple>) -> PyResult<Vec<K>> {
+    tuple.into_iter().map(cast_to_k).collect()
 }
 
 fn cast_to_k(any: Bound<PyAny>) -> PyResult<K> {
+    cast_value(any, &mut Vec::new())
+}
+
+fn cast_container(
+    any: &Bound<PyAny>,
+    ancestors: &mut Vec<*mut pyo3::ffi::PyObject>,
+    convert: impl FnOnce(&mut Vec<*mut pyo3::ffi::PyObject>) -> PyResult<K>,
+) -> PyResult<K> {
+    let ptr = any.as_ptr();
+    if ancestors.contains(&ptr) {
+        return Err(PyValueError::new_err(
+            "Cyclic Python containers cannot be serialized",
+        ));
+    }
+    ancestors.push(ptr);
+    let result = convert(ancestors);
+    ancestors.pop();
+    result
+}
+
+fn cast_value(any: Bound<PyAny>, ancestors: &mut Vec<*mut pyo3::ffi::PyObject>) -> PyResult<K> {
+    if ancestors.len() >= MAX_IPC_NESTING {
+        return Err(PyValueError::new_err(
+            "Python value is nested too deeply for IPC",
+        ));
+    }
     if any.is_instance_of::<PyBool>() {
         Ok(K::Boolean(any.extract::<bool>()?))
         // TODO: this heap allocs on failure
@@ -219,7 +216,7 @@ fn cast_to_k(any: Bound<PyAny>) -> PyResult<K> {
         Ok(K::Symbol(value.to_string()))
     } else if any.is_instance_of::<PyBytes>() {
         let value = any.cast::<PyBytes>()?;
-        Ok(K::String(String::from_utf8(value.as_bytes().to_vec())?))
+        Ok(K::Bytes(value.as_bytes().to_vec()))
     } else if any.hasattr(intern!(any.py(), "_s"))? {
         let series = any.extract::<PySeries>()?.into();
         Ok(K::Series(series))
@@ -241,28 +238,24 @@ fn cast_to_k(any: Bound<PyAny>) -> PyResult<K> {
         let py_delta = any.cast::<PyDelta>()?;
         Ok(K::Duration(py_delta.extract()?))
     } else if any.is_instance_of::<PyDict>() {
-        let py_dict = any.cast::<PyDict>()?;
-        let mut dict = IndexMap::with_capacity(py_dict.len());
-        for (k, v) in py_dict.into_iter() {
-            let k = match k.extract::<&str>() {
-                Ok(s) => s.to_string(),
-                Err(_) => {
-                    return Err(
-                        PythonErr(format!("Requires str as key, got {:?}", k.get_type())).into(),
-                    )
-                }
-            };
-            let v = cast_to_k(v)?;
-            dict.insert(k, v);
-        }
-        Ok(K::Dict(dict))
+        cast_container(&any, ancestors, |ancestors| {
+            let py_dict = any.cast::<PyDict>()?;
+            let mut dict = IndexMap::with_capacity(py_dict.len());
+            for (key, value) in py_dict.into_iter() {
+                let key = key.extract::<&str>()?.to_owned();
+                dict.insert(key, cast_value(value, ancestors)?);
+            }
+            Ok(K::Dict(dict))
+        })
     } else if any.is_instance_of::<PyList>() {
-        let py_list = any.cast::<PyList>()?;
-        let mut k_list = Vec::with_capacity(py_list.len());
-        for py_any in py_list {
-            k_list.push(cast_to_k(py_any)?);
-        }
-        Ok(K::MixedList(k_list))
+        cast_container(&any, ancestors, |ancestors| {
+            let values = any
+                .cast::<PyList>()?
+                .into_iter()
+                .map(|item| cast_value(item, ancestors))
+                .collect::<PyResult<_>>()?;
+            Ok(K::MixedList(values))
+        })
     } else if any.is_instance(&any.py().import("kola.operator")?.getattr("Operator")?)? {
         let value = any.getattr("value")?;
         let name = value.extract::<&str>()?;
@@ -298,5 +291,37 @@ pub fn generate_j6_ipc_msg<'a>(
     match kola::io::generate_j6_ipc_msg(msg_type, enable_compression, cast_to_k(any)?) {
         Ok(bytes) => Ok(PyBytes::new(py, &bytes)),
         Err(e) => Err(PyKolaError::from(e).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Duration, Utc};
+
+    #[test]
+    fn temporal_atoms_keep_calendar_fields_and_microseconds() {
+        Python::initialize();
+        Python::attach(|py| {
+            let day = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let value = cast_k_to_py(py, K::Date(day)).unwrap();
+            assert_eq!(value.extract::<NaiveDate>(py).unwrap(), day);
+
+            let timestamp = NaiveDate::from_ymd_opt(2250, 1, 1)
+                .unwrap()
+                .and_hms_micro_opt(0, 0, 0, 1)
+                .unwrap()
+                .and_utc();
+            let value = cast_k_to_py(py, K::DateTime(timestamp)).unwrap();
+            assert_eq!(value.extract::<DateTime<Utc>>(py).unwrap(), timestamp);
+
+            for duration in [
+                Duration::days(30_000) + Duration::microseconds(3),
+                Duration::days(-30_000) - Duration::microseconds(3),
+            ] {
+                let value = cast_k_to_py(py, K::Duration(duration)).unwrap();
+                assert_eq!(value.extract::<Duration>(py).unwrap(), duration);
+            }
+        });
     }
 }

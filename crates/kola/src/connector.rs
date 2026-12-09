@@ -1,8 +1,9 @@
 use crate::errors::KolaError;
-use crate::serde6::{compress, decompress, deserialize, serialize};
+use crate::serde6::{compress, decompress, deserialize_message, serialize};
 use crate::types::{MsgType, K};
 use rustls::pki_types::ServerName;
 use rustls::StreamOwned;
+use std::collections::VecDeque;
 use std::io::{self, Read as IoRead, Write as IoWrite};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -75,6 +76,125 @@ impl QStream for StreamOwned<rustls::ClientConnection, TcpStream> {
     }
 }
 
+/// Maximum received frame size, including its IPC header, unless configured otherwise.
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+const HEADER_BYTES: usize = 8;
+const MAX_CAPABILITY: u8 = 5;
+const MAX_PENDING_ASYNC: usize = 1024;
+
+struct Frame {
+    kind: MsgType,
+    payload: Vec<u8>,
+}
+
+fn protocol_max_message_bytes(capability: u8) -> u64 {
+    if capability >= 5 {
+        (1 << 40) - 1
+    } else {
+        i32::MAX as u64
+    }
+}
+
+fn checked_payload_len(
+    length: u64,
+    capability: u8,
+    receive_limit: usize,
+) -> Result<usize, KolaError> {
+    let limit = protocol_max_message_bytes(capability).min(receive_limit as u64);
+    if length <= HEADER_BYTES as u64 || length > limit {
+        return Err(KolaError::DeserializationErr(format!(
+            "IPC message length {length} is outside the allowed range ({}–{limit} bytes)",
+            HEADER_BYTES + 1,
+        )));
+    }
+    Ok(length as usize - HEADER_BYTES)
+}
+
+fn allocate_payload(length: usize) -> Result<Vec<u8>, KolaError> {
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(length).map_err(|_| {
+        KolaError::DeserializationErr(format!("Could not allocate {length} bytes for IPC payload"))
+    })?;
+    payload.resize(length, 0);
+    Ok(payload)
+}
+
+fn read_ipc_frame(
+    stream: &mut dyn QStream,
+    capability: u8,
+    receive_limit: usize,
+) -> Result<Frame, KolaError> {
+    let mut header = [0; HEADER_BYTES];
+    stream.read_exact(&mut header)?;
+    match header[0] {
+        1 => (),
+        0 => return Err(KolaError::NotSupportedBigEndianErr()),
+        _ => {
+            return Err(KolaError::DeserializationErr(
+                "Invalid IPC byte order".into(),
+            ))
+        }
+    }
+    let kind = match header[1] {
+        0 => MsgType::Async,
+        1 => MsgType::Sync,
+        2 => MsgType::Response,
+        _ => {
+            return Err(KolaError::DeserializationErr(
+                "Invalid IPC message type".into(),
+            ))
+        }
+    };
+    let length_size = match header[2] {
+        0 => 0,
+        1 => 4,
+        2 if capability >= 5 => 8,
+        _ => {
+            return Err(KolaError::DeserializationErr(
+                "Unsupported IPC compression mode".into(),
+            ))
+        }
+    };
+
+    let length = u64::from(u32::from_le_bytes(header[4..].try_into().unwrap()))
+        | (u64::from(header[3]) << 32);
+    let payload_len = checked_payload_len(length, capability, receive_limit)?;
+    if length_size != 0 && payload_len <= length_size {
+        return Err(KolaError::DeserializationErr(
+            "Incomplete compressed IPC frame".into(),
+        ));
+    }
+    let mut payload = allocate_payload(payload_len)?;
+    stream.read_exact(&mut payload)?;
+
+    if length_size != 0 {
+        let length = if length_size == 4 {
+            u64::from(u32::from_le_bytes(payload[..4].try_into().unwrap()))
+        } else {
+            u64::from_le_bytes(payload[..8].try_into().unwrap())
+        };
+        let output_len = checked_payload_len(length, capability, receive_limit)?;
+        let mut output = allocate_payload(output_len)?;
+        decompress(&payload, &mut output, length_size)?;
+        payload = output;
+    }
+    Ok(Frame { kind, payload })
+}
+
+fn contains_guids(value: &K) -> bool {
+    match value {
+        K::Guid(_) => true,
+        K::Series(series) => series.binary().is_ok(),
+        K::DataFrame(table) => table
+            .columns()
+            .iter()
+            .any(|col| col.as_materialized_series().binary().is_ok()),
+        K::MixedList(items) => items.iter().any(contains_guids),
+        K::Dict(items) => items.values().any(contains_guids),
+        _ => false,
+    }
+}
+
 pub struct Connector {
     pub enable_tls: bool,
     pub is_local: bool,
@@ -84,6 +204,11 @@ pub struct Connector {
     pub user: String,
     pub password: String,
     pub timeout: Duration,
+    /// Limit for received IPC frames, expanded payloads, and queued async data.
+    pub max_message_bytes: usize,
+    negotiated_capability: Option<u8>,
+    pending_async: VecDeque<Vec<u8>>,
+    pending_async_bytes: usize,
     stream: Option<Box<dyn QStream + Send + Sync>>,
 }
 
@@ -108,201 +233,151 @@ impl Connector {
             stream: None,
             is_local,
             timeout: Duration::new(timeout, 0),
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            negotiated_capability: None,
+            pending_async: VecDeque::new(),
+            pending_async_bytes: 0,
             version,
         }
     }
 
-    fn auth(&self, q_stream: &mut impl QStream) -> Result<(), KolaError> {
-        let mut credential = format!("{}:{}", &self.user, &self.password)
-            .as_bytes()
-            .to_vec();
-        credential.push(self.version);
-        credential.push(0);
+    fn requested_capability(&self) -> Result<u8, KolaError> {
+        match self.version {
+            1..=3 | 5 => Ok(self.version),
+            // This codec supports large messages with 32-bit list counts.
+            6 => Ok(MAX_CAPABILITY),
+            _ => Err(KolaError::VersionErr()),
+        }
+    }
+
+    fn auth(&self, q_stream: &mut impl QStream) -> Result<u8, KolaError> {
+        let requested = self.requested_capability()?;
+        let mut credential = format!("{}:{}", &self.user, &self.password).into_bytes();
+        credential.extend_from_slice(&[requested, 0]);
         q_stream.write_all(&credential)?;
-        let mut support_version = [0u8];
-        match q_stream.read(&mut support_version) {
-            Ok(read_length) => {
-                if read_length == 1 {
-                    if support_version[0] >= 1 {
-                        Ok(())
-                    } else {
-                        Err(KolaError::VersionErr())
-                    }
-                } else {
-                    Err(KolaError::AuthErr())
-                }
-            }
-            Err(e) => Err(KolaError::IOError(e)),
+        let mut reply = [0];
+        match q_stream.read_exact(&mut reply) {
+            Ok(()) if matches!(reply[0], 1..=3 | 5) && reply[0] <= requested => Ok(reply[0]),
+            Ok(()) => Err(KolaError::VersionErr()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(KolaError::AuthErr()),
+            Err(e) => Err(e.into()),
         }
     }
 
     pub fn send(&mut self, msg_type: MsgType, expr: &str, args: &[K]) -> Result<(), KolaError> {
-        if self.version <= 6 {
-            if let Some(stream) = &mut self.stream {
-                let expr = expr.trim();
-                // serde::serialize(stream, args.get_item(0).unwrap())
-                if args.is_empty() {
-                    let length = 8 + 6 + expr.len();
-                    let mut vec: Vec<u8> = Vec::with_capacity(length);
-                    vec.write_all(&[1, msg_type as u8, 0, 0])?;
-                    vec.write_all(&(length as u32).to_le_bytes())?;
-                    vec.write_all(&[10, 0])?;
-                    vec.write_all(&(expr.len() as u32).to_le_bytes())?;
-                    vec.write_all(expr.as_bytes())?;
-                    match stream.write_all(&vec) {
-                        Ok(_) => Ok(()),
-                        Err(e) => {
-                            self.shutdown()?;
-                            Err(KolaError::IOError(e))
-                        }
-                    }
-                } else {
-                    if args.len() > 8 {
-                        return Err(KolaError::TooManyArgumentErr());
-                    }
-                    let mut vectors: Vec<Vec<u8>> = Vec::with_capacity(args.len());
-                    for k in args.iter() {
-                        vectors.push(serialize(k)?)
-                    }
-                    let is_lambda = expr.starts_with("{") && expr.ends_with("}");
-                    let length = if is_lambda {
-                        // 100 and 0
-                        8 + 6 + 6 + 2 + expr.len()
-                    } else {
-                        8 + 6 + 6 + expr.len()
-                    };
-                    let mut total_length = length;
-                    for v in vectors.iter() {
-                        total_length += v.len();
-                    }
-                    let mut vec: Vec<u8> = Vec::with_capacity(length);
-                    let length_ext = (total_length >> 32) as u8;
-                    vec.write_all(&[1, msg_type as u8, 0, length_ext])?;
-                    vec.write_all(&(total_length as u32).to_le_bytes())?;
-                    vec.write_all(&[0, 0])?;
-                    vec.write_all(&((args.len() + 1) as u32).to_le_bytes())?;
-                    if is_lambda {
-                        vec.write_all(&[100, 0])?;
-                    }
-                    vec.write_all(&[10, 0])?;
-                    vec.write_all(&(expr.len() as u32).to_le_bytes())?;
-                    vec.write_all(expr.as_bytes())?;
-                    if self.is_local || total_length < 10_000_000 {
-                        match stream.write_all(&vec) {
-                            Ok(_) => (),
-                            Err(e) => {
-                                self.shutdown()?;
-                                return Err(KolaError::IOError(e));
-                            }
-                        };
-                        for vector in vectors.into_iter() {
-                            match stream.write_all(&vector) {
-                                Ok(_) => (),
-                                Err(e) => {
-                                    self.shutdown()?;
-                                    return Err(KolaError::IOError(e));
-                                }
-                            }
-                        }
-                    } else {
-                        let mut orignal_vec = Vec::with_capacity(total_length);
-                        orignal_vec.write_all(&vec)?;
-                        vectors.into_iter().for_each(|v| {
-                            let _ = orignal_vec.write_all(&v);
-                        });
-                        match stream.write_all(&compress(orignal_vec)) {
-                            Ok(_) => (),
-                            Err(e) => {
-                                self.shutdown()?;
-                                return Err(KolaError::IOError(e));
-                            }
-                        }
-                    };
-                    Ok(())
-                }
-            } else {
-                Err(KolaError::NotConnectedErr())
-            }
-        } else {
-            Err(KolaError::NotConnectedErr())
+        let capability = self
+            .negotiated_capability
+            .ok_or_else(KolaError::NotConnectedErr)?;
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(KolaError::NotConnectedErr)?;
+        if args.len() > 8 {
+            return Err(KolaError::TooManyArgumentErr());
         }
+        if capability < 3 && args.iter().any(contains_guids) {
+            return Err(KolaError::NotAbleToSerializeErr(
+                "GUIDs require IPC capability 3 or higher".into(),
+            ));
+        }
+
+        let expr = expr.trim();
+        let expr_len = i32::try_from(expr.len()).map_err(|_| KolaError::OverLengthErr())?;
+        let mut parts = Vec::with_capacity(args.len());
+        let is_lambda = !args.is_empty() && expr.starts_with('{') && expr.ends_with('}');
+        let prefix_len = HEADER_BYTES
+            + 6
+            + expr.len()
+            + if args.is_empty() {
+                0
+            } else {
+                6 + 2 * usize::from(is_lambda)
+            };
+        let mut total_len = prefix_len;
+        let protocol_limit = protocol_max_message_bytes(capability);
+        for arg in args {
+            let body = serialize(arg)?;
+            total_len = total_len
+                .checked_add(body.len())
+                .ok_or_else(KolaError::OverLengthErr)?;
+            if total_len as u64 > protocol_limit {
+                return Err(KolaError::OverLengthErr());
+            }
+            parts.push(body);
+        }
+        if total_len as u64 > protocol_limit {
+            return Err(KolaError::OverLengthErr());
+        }
+
+        let compress_frame = !args.is_empty() && !self.is_local && total_len >= 10_000_000;
+        let mut prefix = Vec::with_capacity(if compress_frame {
+            total_len
+        } else {
+            prefix_len
+        });
+        let length_bytes = (total_len as u64).to_le_bytes();
+        prefix.extend_from_slice(&[1, msg_type as u8, 0, length_bytes[4]]);
+        prefix.extend_from_slice(&length_bytes[..4]);
+        if !args.is_empty() {
+            prefix.extend_from_slice(&[0, 0]);
+            prefix.extend_from_slice(&((args.len() + 1) as u32).to_le_bytes());
+            if is_lambda {
+                prefix.extend_from_slice(&[100, 0]);
+            }
+        }
+        prefix.extend_from_slice(&[10, 0]);
+        prefix.extend_from_slice(&expr_len.to_le_bytes());
+        prefix.extend_from_slice(expr.as_bytes());
+
+        let result = if compress_frame {
+            for body in parts {
+                prefix.extend_from_slice(&body);
+            }
+            stream.write_all(&compress(prefix))
+        } else {
+            stream
+                .write_all(&prefix)
+                .and_then(|()| parts.iter().try_for_each(|body| stream.write_all(body)))
+        };
+        if result.is_err() {
+            let _ = self.shutdown();
+        }
+        result.map_err(KolaError::IOError)
+    }
+
+    fn read_frame(&mut self) -> Result<Frame, KolaError> {
+        let capability = self
+            .negotiated_capability
+            .ok_or_else(KolaError::NotConnectedErr)?;
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(KolaError::NotConnectedErr)?;
+        let frame = read_ipc_frame(stream.as_mut(), capability, self.max_message_bytes);
+        if frame.is_err() {
+            let _ = self.shutdown();
+        }
+        frame
+    }
+
+    fn decode_frame(&mut self, payload: &[u8]) -> Result<K, KolaError> {
+        let capability = self
+            .negotiated_capability
+            .ok_or_else(KolaError::NotConnectedErr)?;
+        let value = deserialize_message(payload, capability >= 3);
+        if matches!(value, Err(ref e) if !matches!(e, KolaError::ServerErr(_))) {
+            let _ = self.shutdown();
+        }
+        value
     }
 
     pub fn receive(&mut self) -> Result<K, KolaError> {
-        if self.version <= 6 {
-            if let Some(stream) = &mut self.stream {
-                let mut header = [0u8; 8];
-                match stream.read_exact(&mut header) {
-                    Ok(_) => (),
-                    Err(e) => {
-                        self.shutdown()?;
-                        return Err(KolaError::IOError(e));
-                    }
-                };
-                let encoding = header[0];
-                if encoding == 0 {
-                    self.shutdown()?;
-                    return Err(KolaError::NotSupportedBigEndianErr());
-                }
-                let compression_mode = header[2];
-                let mut length = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-                length += (header[3] as usize) << 32;
-                if length < 8 {
-                    self.shutdown()?;
-                    return Err(KolaError::DeserializationErr(format!(
-                        "Invalid message length {}",
-                        length
-                    )));
-                }
-                let mut vec: Vec<u8> = vec![0u8; length - 8];
-                match stream.read_exact(&mut vec) {
-                    Ok(_) => (),
-                    Err(e) => {
-                        self.shutdown()?;
-                        return Err(KolaError::IOError(e));
-                    }
-                };
-                // uncompressed length
-                let length_size = match compression_mode {
-                    1 => 4,
-                    2 => 8,
-                    _ => 0,
-                };
-                if vec.len() < length_size {
-                    return Err(KolaError::DeserializationErr(
-                        "Invalid compressed message".to_string(),
-                    ));
-                }
-                if compression_mode == 1 {
-                    length = u32::from_le_bytes(vec[..4].try_into().unwrap()) as usize;
-                    if length < 8 {
-                        return Err(KolaError::DeserializationErr(format!(
-                            "Invalid uncompressed message length {}",
-                            length
-                        )));
-                    }
-                    let mut de_vec = vec![0u8; length - 8];
-                    decompress(&vec, &mut de_vec, 4);
-                    deserialize(&de_vec, &mut 0, false)
-                } else if compression_mode == 2 {
-                    length = u64::from_le_bytes(vec[..8].try_into().unwrap()) as usize;
-                    if length < 8 {
-                        return Err(KolaError::DeserializationErr(format!(
-                            "Invalid uncompressed message length {}",
-                            length
-                        )));
-                    }
-                    let mut de_vec = vec![0u8; length - 8];
-                    decompress(&vec, &mut de_vec, 8);
-                    deserialize(&de_vec, &mut 0, false)
-                } else {
-                    deserialize(&vec, &mut 0, false)
-                }
-            } else {
-                Err(KolaError::NotConnectedErr())
-            }
+        if let Some(payload) = self.pending_async.pop_front() {
+            self.pending_async_bytes -= HEADER_BYTES + payload.len();
+            self.decode_frame(&payload)
         } else {
-            Err(KolaError::NotConnectedErr())
+            let frame = self.read_frame()?;
+            self.decode_frame(&frame.payload)
         }
     }
 
@@ -310,6 +385,7 @@ impl Connector {
         if let Some(_stream) = &self.stream {
             Ok(())
         } else {
+            self.requested_capability()?;
             let socket = format!("{}:{}", &self.host, self.port);
             let mut tcp_stream = if self.timeout.is_zero() {
                 match TcpStream::connect(&socket) {
@@ -356,11 +432,11 @@ impl Connector {
                 let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
                     .map_err(|e| KolaError::Err(e.to_string()))?;
                 let mut tls_stream = StreamOwned::new(conn, tcp_stream);
-                self.auth(&mut tls_stream)?;
+                self.negotiated_capability = Some(self.auth(&mut tls_stream)?);
                 self.stream = Some(Box::new(tls_stream));
                 Ok(())
             } else {
-                self.auth(&mut tcp_stream)?;
+                self.negotiated_capability = Some(self.auth(&mut tcp_stream)?);
                 self.stream = Some(Box::new(tcp_stream));
                 Ok(())
             }
@@ -368,28 +444,45 @@ impl Connector {
     }
 
     pub fn shutdown(&mut self) -> Result<(), KolaError> {
-        if let Some(stream) = &mut self.stream {
-            match stream.shutdown(Shutdown::Both) {
-                Err(e) => {
-                    self.stream = None;
-                    Err(KolaError::IOError(e))
-                }
-                _ => {
-                    self.stream = None;
-                    Ok(())
-                }
-            }
-        } else {
-            Err(KolaError::NotConnectedErr())
-        }
+        self.negotiated_capability = None;
+        self.pending_async.clear();
+        self.pending_async_bytes = 0;
+        let mut stream = self.stream.take().ok_or_else(KolaError::NotConnectedErr)?;
+        stream.shutdown(Shutdown::Both).map_err(KolaError::IOError)
     }
 
     pub fn execute(&mut self, expr: &str, args: &[K]) -> Result<K, KolaError> {
         if self.stream.is_none() {
             self.connect()?;
-        };
+        }
         self.send(MsgType::Sync, expr, args)?;
-        self.receive()
+        loop {
+            let frame = self.read_frame()?;
+            match frame.kind {
+                MsgType::Response => return self.decode_frame(&frame.payload),
+                MsgType::Async => {
+                    let bytes = self
+                        .pending_async_bytes
+                        .saturating_add(HEADER_BYTES + frame.payload.len());
+                    if bytes > self.max_message_bytes
+                        || self.pending_async.len() >= MAX_PENDING_ASYNC
+                    {
+                        let _ = self.shutdown();
+                        return Err(KolaError::DeserializationErr(
+                            "IPC async queue limit exceeded".into(),
+                        ));
+                    }
+                    self.pending_async.push_back(frame.payload);
+                    self.pending_async_bytes = bytes;
+                }
+                MsgType::Sync => {
+                    let _ = self.shutdown();
+                    return Err(KolaError::DeserializationErr(
+                        "Incoming IPC sync requests require a callback".into(),
+                    ));
+                }
+            }
+        }
     }
 
     pub fn execute_async(&mut self, expr: &str, args: &[K]) -> Result<(), KolaError> {
@@ -403,7 +496,104 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::generate_j6_ipc_msg;
+    use polars::prelude::{NamedFrom, Series};
     use rustls::client::danger::ServerCertVerifier;
+    use std::io::Cursor;
+
+    #[derive(Default)]
+    struct MemoryStream {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl IoRead for MemoryStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl IoWrite for MemoryStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl QStream for MemoryStream {
+        fn shutdown(&mut self, _: Shutdown) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn auth_uses_supported_capability_and_reports_the_peer_choice() {
+        let connector = Connector::new("localhost", 5000, "user", "pass", false, 0, 6);
+        let mut stream = MemoryStream {
+            input: Cursor::new(vec![3]),
+            ..MemoryStream::default()
+        };
+        assert_eq!(connector.auth(&mut stream).unwrap(), 3);
+        assert_eq!(stream.output, b"user:pass\x05\0");
+    }
+
+    #[test]
+    fn sync_preserves_pending_async_messages_in_arrival_order() {
+        let mut connector = Connector::new("localhost", 5000, "", "", false, 0, 5);
+        let bytes = [
+            generate_j6_ipc_msg(MsgType::Async, false, K::I64(11)).unwrap(),
+            generate_j6_ipc_msg(MsgType::Async, false, K::I64(12)).unwrap(),
+            generate_j6_ipc_msg(MsgType::Response, false, K::I64(42)).unwrap(),
+        ]
+        .concat();
+        connector.negotiated_capability = Some(3);
+        connector.stream = Some(Box::new(MemoryStream {
+            input: Cursor::new(bytes),
+            ..MemoryStream::default()
+        }));
+
+        assert_eq!(connector.execute("40+2", &[]).unwrap(), K::I64(42));
+        assert_eq!(connector.receive().unwrap(), K::I64(11));
+        assert_eq!(connector.receive().unwrap(), K::I64(12));
+        assert_eq!(connector.pending_async_bytes, 0);
+    }
+
+    #[test]
+    fn receive_respects_capability_and_limits_both_frame_sizes() {
+        let length = u64::from(i32::MAX as u32) + 1;
+        assert!(checked_payload_len(length, 3, usize::MAX).is_err());
+        assert!(checked_payload_len(length, 5, usize::MAX).is_ok());
+
+        let value = K::Series(Series::new("boolean".into(), vec![true; 2000]));
+        let plain_len = generate_j6_ipc_msg(
+            MsgType::Response,
+            false,
+            K::Series(Series::new("boolean".into(), vec![true; 2000])),
+        )
+        .unwrap()
+        .len();
+        let compressed = generate_j6_ipc_msg(MsgType::Response, true, value).unwrap();
+        assert!(compressed.len() < plain_len);
+        for limit in [compressed.len() - 1, compressed.len()] {
+            let mut stream = MemoryStream {
+                input: Cursor::new(compressed.clone()),
+                ..MemoryStream::default()
+            };
+            assert!(read_ipc_frame(&mut stream, 3, limit).is_err());
+        }
+        let mut stream = MemoryStream {
+            input: Cursor::new(compressed),
+            ..MemoryStream::default()
+        };
+        let frame = read_ipc_frame(&mut stream, 3, plain_len).unwrap();
+        assert_eq!(
+            deserialize_message(&frame.payload, true).unwrap(),
+            K::Series(Series::new("boolean".into(), vec![true; 2000]))
+        );
+    }
 
     #[test]
     fn tls_server_name_accepts_ip_and_rejects_invalid_host() {

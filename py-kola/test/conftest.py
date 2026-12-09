@@ -1,50 +1,54 @@
-import os
+import contextlib
 import shutil
+import socket
 import subprocess
-from time import sleep
+from time import monotonic, sleep
 
 import pytest
 
-from kola import Q
-
-q_test_port = 1801
-
-qConn = Q("localhost", q_test_port)
+from kola import KolaIOError, Q
 
 
 @pytest.fixture(scope="session")
-def start_q_process(request):
-    if shutil.which("q") is None:
+def q():
+    executable = shutil.which("q")
+    if executable is None:
         pytest.skip("q binary not found on PATH — install kdb+/q to run these tests")
 
-    os.system(
-        "lsof -i:{} | tail -1 | awk '{{print $2}}' | xargs kill -9".format(q_test_port)
-    )
-    proc = subprocess.Popen(["q", "-p", str(q_test_port)])
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
 
-    timeout = 10  # seconds
-    elapsed = 0.0
-    while os.system("lsof -i:{}".format(q_test_port)) > 0:
-        if proc.poll() is not None:
-            pytest.fail(
-                "q process exited immediately with code {} — check your kdb+ license".format(
-                    proc.returncode
-                )
-            )
-        sleep(0.1)
-        elapsed += 0.1
-        if elapsed >= timeout:
-            proc.kill()
-            pytest.fail(
-                "q process failed to start on port {} within {}s".format(
-                    q_test_port, timeout
-                )
-            )
-
-    qConn.connect()
-    request.addfinalizer(proc.kill)
-
-
-@pytest.fixture
-def q(start_q_process):
-    return qConn
+    with subprocess.Popen(
+        [executable, "-p", str(port)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+    ) as process:
+        conn = Q("127.0.0.1", port, timeout=1)
+        try:
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                if process.poll() is not None:
+                    pytest.fail(
+                        f"q exited during startup with code {process.returncode}"
+                    )
+                try:
+                    pid = conn.sync(".z.i")
+                except KolaIOError:
+                    sleep(0.1)
+                    continue
+                if pid != process.pid:
+                    pytest.fail(f"Port {port} belongs to another process")
+                break
+            else:
+                pytest.fail(f"q did not start on port {port} within 10 seconds")
+            yield conn
+        finally:
+            with contextlib.suppress(KolaIOError):
+                conn.disconnect()
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()

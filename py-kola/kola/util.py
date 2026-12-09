@@ -23,4 +23,7 @@ def serialize_as_ipc_bytes6(
     )
 
 
-__all__ = [read_binary6, serialize_as_ipc_bytes6]
+__all__ = [
+    "read_binary6",
+    "serialize_as_ipc_bytes6",
+]

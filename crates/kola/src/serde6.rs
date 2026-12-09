@@ -1,13 +1,13 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use indexmap::IndexMap;
+use polars::chunked_array::builder::CategoricalChunkedBuilder;
 use polars::chunked_array::ops::ChunkFillNullValue;
 use polars::datatypes::{DataType as PolarsDataType, TimeUnit as PolarTimeUnit};
-use polars::prelude::{Categories, DataFrame};
+use polars::prelude::{Categorical32Type, Categories, Column, DataFrame};
 use polars::series::{IntoSeries, Series};
 use polars_arrow::array::{
     Array, BinaryViewArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array,
     Float64Array, Int16Array, Int32Array, Int64Array, ListArray, PrimitiveArray, UInt8Array,
-    Utf8ViewArray,
 };
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::datatypes::{ArrowDataType, Field, TimeUnit};
@@ -15,15 +15,17 @@ use polars_arrow::legacy::kernels::set::set_at_nulls;
 use polars_arrow::types::NativeType;
 use polars_arrow::{array::Utf8Array, offset::OffsetsBuffer};
 use polars_buffer::Buffer;
-use rayon::iter::IntoParallelIterator;
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::cmp::min;
 use std::io::Write;
+use std::mem::MaybeUninit;
 use uuid::Uuid;
 // time difference between chrono and q types
 pub const NANOS_DIFF: i64 = 946684800000000000;
 const NANOS_PER_DAY: i64 = 86400000000000;
 const MS_PER_DAY: f64 = 86400000.0;
+// Below this size, scheduling column work can cost more than encoding or decoding it.
+const MIN_PARALLEL_TABLE_BYTES: usize = 64 * 1024;
 pub const DAY_DIFF: i32 = 730120;
 const K_TYPE_NAME: [&str; 20] = [
     "",
@@ -51,13 +53,67 @@ const K_TYPE_NAME: [&str; 20] = [
 use crate::types::get_series_len;
 use crate::{
     errors::KolaError,
-    types::{Operator, K, K_TYPE_SIZE},
+    types::{Operator, K, K_TYPE_SIZE, MAX_IPC_NESTING},
 };
 
-pub fn deserialize(vec: &[u8], pos: &mut usize, is_column: bool) -> Result<K, KolaError> {
-    let k_type = vec[*pos];
+fn decode_error(message: impl ToString) -> KolaError {
+    KolaError::DeserializationErr(message.to_string())
+}
+
+fn read_type(bytes: &[u8], pos: &mut usize) -> Result<u8, KolaError> {
+    let value = *bytes
+        .get(*pos)
+        .ok_or_else(|| decode_error("Missing IPC type"))?;
     *pos += 1;
+    Ok(value)
+}
+
+fn read_list_header(bytes: &[u8], pos: usize) -> Result<(usize, usize), KolaError> {
+    let header = bytes
+        .get(pos..)
+        .and_then(|rest| rest.get(..5))
+        .ok_or_else(|| decode_error("Incomplete IPC list header"))?;
+    let count = i32::from_le_bytes(header[1..].try_into().unwrap());
+    let count = usize::try_from(count).map_err(|_| decode_error("Invalid IPC list count"))?;
+    Ok((count, pos + 5))
+}
+
+pub fn deserialize(vec: &[u8], pos: &mut usize, is_column: bool) -> Result<K, KolaError> {
+    deserialize_value(vec, pos, is_column, 0, true)
+}
+
+pub(crate) fn deserialize_message(vec: &[u8], allow_guids: bool) -> Result<K, KolaError> {
+    let mut pos = 0;
+    let value = deserialize_value(vec, &mut pos, false, 0, allow_guids)?;
+    if pos != vec.len() {
+        return Err(decode_error(
+            "IPC payload length does not match the decoded value",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_value(
+    vec: &[u8],
+    pos: &mut usize,
+    is_column: bool,
+    depth: usize,
+    allow_guids: bool,
+) -> Result<K, KolaError> {
+    if depth >= MAX_IPC_NESTING {
+        return Err(decode_error("IPC values are nested too deeply"));
+    }
+    let k_type = read_type(vec, pos)?;
+    if !allow_guids && matches!(k_type, 2 | 254) {
+        return Err(decode_error("GUIDs require IPC capability 3 or higher"));
+    }
     let start_pos = *pos;
+    if (237..=255).contains(&k_type) && k_type != 245 {
+        let size = K_TYPE_SIZE[256 - usize::from(k_type)];
+        if size > vec.len() - start_pos {
+            return Err(decode_error("Incomplete IPC atom"));
+        }
+    }
     match k_type {
         237..=255 => match k_type {
             255 => {
@@ -197,7 +253,7 @@ pub fn deserialize(vec: &[u8], pos: &mut usize, is_column: bool) -> Result<K, Ko
                 } else if k_type == 238 {
                     seconds = unit;
                 } else if k_type == 239 {
-                    seconds = unit * 60;
+                    seconds = unit.saturating_mul(60);
                 }
                 *pos += 4;
                 Ok(K::Time(
@@ -218,13 +274,14 @@ pub fn deserialize(vec: &[u8], pos: &mut usize, is_column: bool) -> Result<K, Ko
                 Ok(end_pos) => end_pos,
                 Err(e) => {
                     if !is_column && k_type == 0 {
-                        *pos += 1;
-                        let length =
-                            u32::from_le_bytes(vec[*pos..*pos + 4].try_into().unwrap()) as usize;
-                        *pos += 4;
-                        let mut res = Vec::with_capacity(length);
+                        let (length, start) = read_list_header(vec, *pos)?;
+                        *pos = start;
+                        if length > (vec.len() - start) / 2 {
+                            return Err(decode_error("Incomplete IPC mixed list"));
+                        }
+                        let mut res = Vec::with_capacity(length.min(4096));
                         for _ in 0..length {
-                            res.push(deserialize(vec, pos, false)?);
+                            res.push(deserialize_value(vec, pos, false, depth + 1, allow_guids)?);
                         }
                         return Ok(K::MixedList(res));
                     } else {
@@ -240,93 +297,106 @@ pub fn deserialize(vec: &[u8], pos: &mut usize, is_column: bool) -> Result<K, Ko
                 deserialize_series(&vec[start_pos..end_pos], k_type, true)
             }
         }
-        99 => {
-            if vec[*pos] == 98 {
-                let mut key_df: DataFrame = deserialize(vec, pos, true)?.try_into()?;
-                let value_df: DataFrame = deserialize(vec, pos, true)?.try_into()?;
-                key_df = key_df
-                    .hstack(value_df.columns())
-                    .map_err(|e| KolaError::Err(e.to_string()))?;
-                Ok(K::DataFrame(key_df))
-            } else if vec[*pos] == 11 {
+        99 => match vec.get(*pos).copied() {
+            Some(98) => {
+                let key_df: DataFrame =
+                    deserialize_value(vec, pos, true, depth + 1, allow_guids)?.try_into()?;
+                let value_df: DataFrame =
+                    deserialize_value(vec, pos, true, depth + 1, allow_guids)?.try_into()?;
+                Ok(K::DataFrame(
+                    key_df.hstack(value_df.columns()).map_err(decode_error)?,
+                ))
+            }
+            Some(11) => {
                 *pos += 1;
                 let end_pos = calculate_array_end_index(vec, *pos, 11)?;
-                let keys = deserialize_series(&vec[*pos..end_pos], 11, true)?;
+                let keys = Series::try_from(deserialize_series(&vec[*pos..end_pos], 11, true)?)?;
+                let keys = keys.cat32().map_err(decode_error)?;
                 *pos = end_pos;
-                if vec[end_pos] > 19 {
-                    return Err(KolaError::Err(format!(
-                        "Not support k type {:?} values in dictionary",
-                        vec[end_pos]
+                let value_type = *vec
+                    .get(end_pos)
+                    .ok_or_else(|| decode_error("Missing IPC dictionary values"))?;
+                if value_type > 19 {
+                    return Err(decode_error(format!(
+                        "Unsupported IPC dictionary value type {value_type}"
                     )));
                 }
-                let values = deserialize(vec, pos, is_column)?;
-                let keys = Series::try_from(keys).unwrap();
-                match values {
-                    K::Series(s) => {
-                        let mut dict = IndexMap::with_capacity(keys.len());
-                        for (k, v) in keys.cat32().unwrap().iter_str().zip(s.iter()) {
-                            dict.insert(k.unwrap().to_string(), K::from_any_value(v));
-                        }
-                        Ok(K::Dict(dict))
-                    }
-                    K::MixedList(l) => {
-                        let mut dict = IndexMap::with_capacity(keys.len());
-                        for (k, v) in keys.cat32().unwrap().iter_str().zip(l) {
-                            dict.insert(k.unwrap().to_string(), v);
-                        }
-                        Ok(K::Dict(dict))
-                    }
-                    K::String(s) => {
-                        let mut dict = IndexMap::with_capacity(keys.len());
-                        for (k, v) in keys.cat32().unwrap().iter_str().zip(s.bytes()) {
-                            dict.insert(k.unwrap().to_string(), K::Char(v));
-                        }
-                        Ok(K::Dict(dict))
-                    }
-                    _ => unreachable!(),
+                let (value_count, values_start) = read_list_header(vec, end_pos + 1)?;
+                if value_count != keys.len() {
+                    return Err(decode_error("IPC dictionary key and value counts differ"));
                 }
-            } else {
-                Err(KolaError::Err(format!(
-                    "Only support symbol keys dictionary or keyed table, got k type {:?}",
-                    vec[*pos]
-                )))
+                let values = deserialize_value(vec, pos, is_column, depth + 1, allow_guids)?;
+                let mut dict = IndexMap::with_capacity(keys.len());
+                let names = keys.iter_str().map(|key| key.unwrap_or("").to_owned());
+                match values {
+                    K::Series(s) => dict.extend(names.zip(s.iter().map(K::from_any_value))),
+                    K::MixedList(l) => dict.extend(names.zip(l)),
+                    K::String(_) if value_type == 10 => {
+                        dict.extend(names.zip(vec[values_start..*pos].iter().copied().map(K::Char)))
+                    }
+                    _ => return Err(decode_error("Unsupported IPC dictionary values")),
+                }
+                Ok(K::Dict(dict))
             }
-        }
+            _ => Err(decode_error(
+                "Expected symbol keys or a keyed table in IPC dictionary",
+            )),
+        },
         98 => {
+            let table_header = vec.get(*pos..).and_then(|rest| rest.get(..3));
+            if !matches!(table_header, Some([_, 99, 11])) {
+                return Err(decode_error("Invalid IPC table header"));
+            }
             *pos += 3;
             let end_pos = calculate_array_end_index(vec, *pos, 11)?;
-            let k = deserialize_series(&vec[*pos..end_pos], 11, false)?;
+            let symbols = Series::try_from(deserialize_series(&vec[*pos..end_pos], 11, false)?)?;
+            let symbols = symbols.str().map_err(decode_error)?;
             *pos = end_pos;
-            let symbols = if let K::Series(series) = k {
-                series
-            } else {
-                return Err(KolaError::DeserializationErr(format!(
-                    "Expecting array, but got {k:?}"
-                )));
-            };
-            let symbols = symbols.str().unwrap();
-            *pos += 6;
-            let mut k_types = vec![0u8; symbols.len()];
-            let mut vectors: Vec<&[u8]> = Vec::with_capacity(symbols.len());
-            for k_type in k_types.iter_mut().take(symbols.len()) {
-                *k_type = vec[*pos];
-                *pos += 1;
-                let end_pos = calculate_array_end_index(vec, *pos, *k_type)?;
-                vectors.push(&vec[*pos..end_pos]);
+            if read_type(vec, pos)? != 0 {
+                return Err(decode_error("Expected an IPC list of table columns"));
+            }
+            let (column_count, start) = read_list_header(vec, *pos)?;
+            if column_count != symbols.len() || column_count > (vec.len() - start) / 6 {
+                return Err(decode_error("Invalid IPC table column count"));
+            }
+            *pos = start;
+            let columns_start = *pos;
+            let mut k_types = Vec::with_capacity(symbols.len());
+            let mut sources = Vec::with_capacity(symbols.len());
+            for _ in 0..symbols.len() {
+                let k_type = read_type(vec, pos)?;
+                if !allow_guids && k_type == 2 {
+                    return Err(decode_error("GUIDs require IPC capability 3 or higher"));
+                }
+                let end_pos = calculate_array_end_index(vec, *pos, k_type)?;
+                k_types.push(k_type);
+                sources.push(&vec[*pos..end_pos]);
                 *pos = end_pos;
             }
 
-            let mut columns: Vec<Series> = vectors
-                .par_iter()
-                .zip(k_types.clone())
-                .map(|(v, t)| deserialize_series(v, t, true)?.try_into())
-                .collect::<Result<_, KolaError>>()?;
-            columns.iter_mut().zip(symbols.iter()).for_each(|(c, n)| {
-                c.rename(n.unwrap_or("").into());
-            });
+            let decode_column = |(bytes, k_type): (&&[u8], u8)| {
+                Series::try_from(deserialize_series(bytes, k_type, true)?)
+            };
+            let columns: Vec<Series> = if use_parallel_columns(sources.len(), *pos - columns_start)
+            {
+                sources
+                    .par_iter()
+                    .zip(k_types)
+                    .map(decode_column)
+                    .collect::<Result<Vec<_>, _>>()
+            } else {
+                sources.iter().zip(k_types).map(decode_column).collect()
+            }?;
+            let columns = columns
+                .into_iter()
+                .zip(symbols.iter())
+                .map(|(mut series, name)| {
+                    series.rename(name.unwrap_or("").into());
+                    series.into()
+                })
+                .collect();
             Ok(K::DataFrame(
-                DataFrame::new_infer_height(columns.into_iter().map(|c| c.into()).collect())
-                    .unwrap(),
+                DataFrame::new_infer_height(columns).map_err(decode_error)?,
             ))
         }
         101 | 102 => {
@@ -402,98 +472,71 @@ fn create_field(k_type: u8, name: &str) -> Result<Field, KolaError> {
     }
 }
 
+fn fixed_list_end(
+    bytes: &[u8],
+    pos: usize,
+    count: usize,
+    width: usize,
+) -> Result<usize, KolaError> {
+    if count > (bytes.len() - pos) / width {
+        return Err(decode_error("Incomplete IPC vector"));
+    }
+    Ok(pos + count * width)
+}
+
+fn symbol_list_end(bytes: &[u8], mut pos: usize, count: usize) -> Result<usize, KolaError> {
+    let mut remaining = count;
+    while remaining != 0 {
+        let byte = *bytes
+            .get(pos)
+            .ok_or_else(|| decode_error("Unterminated symbol"))?;
+        remaining -= usize::from(byte == 0);
+        pos += 1;
+    }
+    Ok(pos)
+}
+
 fn calculate_array_end_index(vec: &[u8], start_pos: usize, k_type: u8) -> Result<usize, KolaError> {
-    let mut pos = start_pos;
+    let (length, mut pos) = read_list_header(vec, start_pos)?;
     match k_type {
         0 => {
-            pos += 1;
-            let length = u32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
             if length == 0 {
                 return Ok(pos);
             }
-            let sub_k_type = vec[pos];
-            if sub_k_type > 19 {
-                return Err(KolaError::NotSupportedKNestedListErr(sub_k_type));
+            let sub_type = *vec
+                .get(pos)
+                .ok_or_else(|| decode_error("Missing IPC nested list type"))?;
+            if !matches!(sub_type, 1 | 4..=12) {
+                return Err(KolaError::NotSupportedKNestedListErr(sub_type));
             }
-            let k_size = K_TYPE_SIZE[sub_k_type as usize];
-            if let 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 = sub_k_type {
-                for _ in 0..length {
-                    let current_k_type = vec[pos];
-                    if sub_k_type != current_k_type && current_k_type != 0 {
-                        return Err(KolaError::NotSupportedKMixedListErr(sub_k_type, vec[pos]));
-                    }
-                    pos += 2;
-                    let sub_length = i32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap());
-                    if current_k_type == 0 && sub_length > 0 {
-                        return Err(KolaError::NotSupportedKMixedListErr(sub_k_type, vec[pos]));
-                    }
-                    pos += 4;
-                    pos += k_size * sub_length as usize;
+            let width = K_TYPE_SIZE[sub_type as usize];
+            for _ in 0..length {
+                let current_type = read_type(vec, &mut pos)?;
+                if current_type != sub_type && current_type != 0 {
+                    return Err(KolaError::NotSupportedKMixedListErr(sub_type, current_type));
                 }
-                Ok(pos)
-            } else if let 11 = sub_k_type {
-                for _ in 0..length {
-                    let current_k_type = vec[pos];
-                    if sub_k_type != current_k_type && current_k_type != 0 {
-                        return Err(KolaError::NotSupportedKMixedListErr(sub_k_type, vec[pos]));
-                    }
-                    pos += 2;
-                    let sub_length = i32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap());
-                    if current_k_type == 0 && sub_length > 0 {
-                        return Err(KolaError::NotSupportedKMixedListErr(sub_k_type, vec[pos]));
-                    }
-                    pos += 4;
-                    for _ in 0..sub_length {
-                        let mut k = 0;
-                        while pos + k < vec.len() && vec[pos + k] != 0 {
-                            k += 1;
-                        }
-                        if pos + k >= vec.len() {
-                            return Err(KolaError::DeserializationErr(
-                                "Unterminated symbol".to_string(),
-                            ));
-                        }
-                        pos += k + 1;
-                    }
+                let (count, start) = read_list_header(vec, pos)?;
+                if current_type == 0 && count != 0 {
+                    return Err(KolaError::NotSupportedKMixedListErr(sub_type, current_type));
                 }
-                Ok(pos)
-            } else {
-                Err(KolaError::NotSupportedKNestedListErr(sub_k_type))
-            }
-        }
-        // symbol list
-        11 => {
-            pos += 1;
-            let length = u32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            let mut i = 0;
-            while i < length {
-                if pos >= vec.len() {
-                    return Err(KolaError::DeserializationErr(
-                        "Unterminated symbol".to_string(),
-                    ));
-                }
-                if vec[pos] == 0 {
-                    i += 1;
-                }
-                pos += 1;
+                pos = if sub_type == 11 {
+                    symbol_list_end(vec, start, count)?
+                } else {
+                    fixed_list_end(vec, start, count, width)?
+                };
             }
             Ok(pos)
         }
-        _ => {
-            if k_type > 19 {
-                Err(KolaError::NotSupportedKListErr(k_type))
-            } else if K_TYPE_SIZE[k_type as usize] > 0 {
-                pos += 1;
-                let length = u32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap()) as usize;
-                let k_size = K_TYPE_SIZE[k_type as usize];
-                Ok(pos + 4 + k_size * length)
-            } else {
-                Err(KolaError::NotSupportedKListErr(k_type))
-            }
-        }
+        11 => symbol_list_end(vec, pos, length),
+        _ => match K_TYPE_SIZE.get(k_type as usize) {
+            Some(&width) if width != 0 => fixed_list_end(vec, pos, length, width),
+            _ => Err(KolaError::NotSupportedKListErr(k_type)),
+        },
     }
+}
+
+fn use_parallel_columns(count: usize, bytes: usize) -> bool {
+    count > 1 && bytes >= MIN_PARALLEL_TABLE_BYTES && rayon::current_num_threads() > 1
 }
 
 fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, KolaError> {
@@ -501,9 +544,15 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
     let length = u32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
     if length == 0 {
+        if k_type == 11 && !as_column {
+            return Ok(K::Series(Series::new_empty(
+                "symbol".into(),
+                &PolarsDataType::String,
+            )));
+        }
         return new_empty_series(k_type);
     }
-    let mut series: Series;
+    let series: Series;
     let array_box: Box<dyn Array>;
     let array_vec = &vec[pos..];
     let name = K_TYPE_NAME[k_type as usize];
@@ -513,7 +562,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
             array_box =
                 BooleanArray::from_slice(array_vec.iter().map(|u| *u == 1).collect::<Vec<_>>())
                     .boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         2 => {
@@ -523,12 +572,12 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 None,
             )
             .boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         4 => {
             array_box = UInt8Array::from_vec(array_vec.to_vec()).boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         5 => {
@@ -538,7 +587,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 Bitmap::from_iter(slice.iter().map(|s| *s > i16::MIN + 1 && *s < i16::MAX));
             let mut array = Int16Array::from_vec(native_vec);
             array.set_validity(Some(bitmap));
-            series = Series::from_arrow(name.into(), array.boxed()).unwrap();
+            series = Series::from_arrow(name.into(), array.boxed()).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         6 => {
@@ -548,7 +597,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 Bitmap::from_iter(slice.iter().map(|s| *s > i32::MIN + 1 && *s < i32::MAX));
             let mut array = Int32Array::from_vec(native_vec);
             array.set_validity(Some(bitmap));
-            series = Series::from_arrow(name.into(), array.boxed()).unwrap();
+            series = Series::from_arrow(name.into(), array.boxed()).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         7 => {
@@ -558,7 +607,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 Bitmap::from_iter(slice.iter().map(|s| *s > i64::MIN + 1 && *s < i64::MAX));
             let mut array = Int64Array::from_vec(native_vec);
             array.set_validity(Some(bitmap));
-            series = Series::from_arrow(name.into(), array.boxed()).unwrap();
+            series = Series::from_arrow(name.into(), array.boxed()).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         8 => {
@@ -567,7 +616,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
             let bitmap = Bitmap::from_iter(slice.iter().map(|s| !f32::is_nan(*s)));
             let mut array = Float32Array::from_vec(native_vec);
             array.set_validity(Some(bitmap));
-            series = Series::from_arrow(name.into(), array.boxed()).unwrap();
+            series = Series::from_arrow(name.into(), array.boxed()).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         9 => {
@@ -576,18 +625,31 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
             let bitmap = Bitmap::from_iter(slice.iter().map(|s| !f64::is_nan(*s)));
             let mut array = Float64Array::from_vec(native_vec);
             array.set_validity(Some(bitmap));
-            series = Series::from_arrow(name.into(), array.boxed()).unwrap();
+            series = Series::from_arrow(name.into(), array.boxed()).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         10 => {
             if as_column {
                 let offsets: Vec<i64> = (0..=length as i64).collect();
                 array_box = create_lossy_utf8_array(offsets, array_vec.to_vec()).boxed();
-                series = Series::from_arrow(name.into(), array_box).unwrap();
+                series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
                 Ok(K::Series(series))
             } else {
                 Ok(K::String(String::from_utf8_lossy(array_vec).to_string()))
             }
+        }
+        11 if as_column => {
+            let categories = Categories::global();
+            let dtype = PolarsDataType::Categorical(categories.clone(), categories.mapping());
+            let mut builder =
+                CategoricalChunkedBuilder::<Categorical32Type>::new(name.into(), dtype);
+            builder.reserve(length);
+            for bytes in array_vec.split(|&byte| byte == 0).take(length) {
+                builder
+                    .append_str(&String::from_utf8_lossy(bytes))
+                    .map_err(|err| KolaError::DeserializationErr(err.to_string()))?;
+            }
+            Ok(K::Series(builder.finish().into_series()))
         }
         11 => {
             let mut v8: Vec<u8> = Vec::with_capacity(vec.len() - length);
@@ -614,15 +676,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 )
             }
             .boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
-            if as_column {
-                series = series
-                    .cast(&PolarsDataType::Categorical(
-                        Categories::global(),
-                        Categories::global().mapping(),
-                    ))
-                    .unwrap();
-            }
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         12 => {
@@ -642,7 +696,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 Some(bitmap),
             );
             array_box = array.boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         14 => {
@@ -658,7 +712,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 .collect::<Vec<_>>();
             let array = PrimitiveArray::new(ArrowDataType::Date32, slice.into(), Some(bitmap));
             array_box = array.boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         15 => {
@@ -670,7 +724,9 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                     if t.is_nan() {
                         i64::MIN
                     } else if t.is_finite() {
-                        (*t * MS_PER_DAY).round() as i64 * 1000000 + NANOS_DIFF
+                        ((*t * MS_PER_DAY).round() as i64)
+                            .saturating_mul(1_000_000)
+                            .saturating_add(NANOS_DIFF)
                     } else if t.is_sign_positive() {
                         i64::MAX
                     } else {
@@ -685,7 +741,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 Some(bitmap),
             );
             array_box = array.boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         // timespan
@@ -699,7 +755,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 Some(bitmap),
             );
             array_box = array.boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         // minutes, seconds, time
@@ -729,7 +785,7 @@ fn deserialize_series(vec: &[u8], k_type: u8, as_column: bool) -> Result<K, Kola
                 Some(bitmap),
             );
             array_box = array.boxed();
-            series = Series::from_arrow(name.into(), array_box).unwrap();
+            series = Series::from_arrow(name.into(), array_box).map_err(decode_error)?;
             Ok(K::Series(series))
         }
         _ => Err(KolaError::NotSupportedKListErr(k_type)),
@@ -767,6 +823,23 @@ fn new_empty_series(k_type: u8) -> Result<K, KolaError> {
     Ok(K::Series(series))
 }
 
+fn append_fixed_width_sublists(
+    mut input: &[u8],
+    ends: &mut [i64],
+    width: usize,
+    mut append: impl FnMut(&[u8]),
+) {
+    let mut offset = 0;
+    for end in ends {
+        let length = i32::from_le_bytes(input[2..6].try_into().unwrap());
+        let (values, rest) = input[6..].split_at(length as usize * width);
+        append(values);
+        input = rest;
+        offset += i64::from(length);
+        *end = offset;
+    }
+}
+
 fn deserialize_nested_array(vec: &[u8]) -> Result<K, KolaError> {
     let mut pos: usize = 1;
     let length = u32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap()) as usize;
@@ -775,22 +848,28 @@ fn deserialize_nested_array(vec: &[u8]) -> Result<K, KolaError> {
     let k_size = K_TYPE_SIZE[k_type as usize];
     let name = K_TYPE_NAME[k_type as usize];
     let mut offsets: Vec<i64> = vec![0i64; length + 1];
-    let mut v8 = Vec::with_capacity(length * k_size);
-    // bool, byte, short, int, long, real, float, string
+    let mut v8 = Vec::new();
+    let mut floats = Vec::new();
     if let 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 = k_type {
-        for i in 0..length {
-            pos += 2;
-            let sub_length = i32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap());
-            offsets[i + 1] = sub_length as i64 + offsets[i];
-            pos += 4;
-            v8.write_all(&vec[pos..pos + k_size * sub_length as usize])
-                .unwrap();
-            pos += k_size * sub_length as usize;
+        let input = &vec[pos..];
+        // The end index is already known. Each sublist has a six-byte header.
+        let value_bytes = input.len() - length * 6;
+        if k_type == 9 {
+            floats.reserve_exact(value_bytes / k_size);
+            append_fixed_width_sublists(input, &mut offsets[1..], k_size, |bytes| {
+                let (values, _) = bytes.as_chunks::<8>();
+                floats.extend(values.iter().copied().map(f64::from_le_bytes));
+            });
+        } else {
+            v8.reserve_exact(value_bytes);
+            append_fixed_width_sublists(input, &mut offsets[1..], k_size, |bytes| {
+                v8.extend_from_slice(bytes);
+            });
         }
     } else if let 11 = k_type {
         let mut sub_offsets: Vec<i64> = Vec::new();
         sub_offsets.push(0);
-        v8 = Vec::with_capacity(vec.len());
+        let mut v8 = Vec::with_capacity(vec.len());
         for i in 0..length {
             pos += 2;
             let sub_length = i32::from_le_bytes(vec[pos..pos + 4].try_into().unwrap());
@@ -821,19 +900,20 @@ fn deserialize_nested_array(vec: &[u8]) -> Result<K, KolaError> {
 
         let field = create_field(k_type, "symbol").unwrap();
         let offsets_buf = OffsetsBuffer::<i64>::try_from(offsets).unwrap();
-        let list_array = ListArray::<i32>::new(
+        let list_array = ListArray::<i32>::try_new(
             ArrowDataType::List(Box::new(field)),
-            OffsetsBuffer::<i32>::try_from(&offsets_buf).unwrap(),
+            OffsetsBuffer::<i32>::try_from(&offsets_buf).map_err(decode_error)?,
             array_box,
             None,
-        );
-        let series = Series::from_arrow(name.into(), list_array.boxed()).unwrap();
+        )
+        .map_err(decode_error)?;
+        let series = Series::from_arrow(name.into(), list_array.boxed()).map_err(decode_error)?;
         let series = series
             .cast(&PolarsDataType::List(
                 PolarsDataType::Categorical(Categories::global(), Categories::global().mapping())
                     .boxed(),
             ))
-            .unwrap();
+            .map_err(decode_error)?;
         return Ok(K::Series(series));
     } else {
         return Err(KolaError::NotSupportedKNestedListErr(k_type));
@@ -850,8 +930,7 @@ fn deserialize_nested_array(vec: &[u8]) -> Result<K, KolaError> {
                         .boxed();
                 field = create_field(k_type, "boolean").unwrap();
             } else if k_type == 4 {
-                let bytes: Buffer<u8> = v8.to_vec().into();
-                array_box = UInt8Array::from_slice(bytes.as_slice()).boxed();
+                array_box = UInt8Array::from_vec(v8).boxed();
                 field = create_field(k_type, "byte").unwrap();
             } else if k_type == 5 {
                 let native_vec: Vec<i16> = to_native_vec(&v8);
@@ -886,10 +965,8 @@ fn deserialize_nested_array(vec: &[u8]) -> Result<K, KolaError> {
                 array_box = array.boxed();
                 field = create_field(k_type, "real").unwrap();
             } else if k_type == 9 {
-                let native_vec: Vec<f64> = to_native_vec(&v8);
-                let slice = native_vec.as_slice();
-                let bitmap = Bitmap::from_iter(slice.iter().map(|s| !f64::is_nan(*s)));
-                let mut array = Float64Array::from_vec(native_vec);
+                let bitmap = Bitmap::from_iter(floats.iter().map(|f| !f.is_nan()));
+                let mut array = Float64Array::from_vec(floats);
                 array.set_validity(Some(bitmap));
                 array_box = array.boxed();
                 field = create_field(k_type, "float").unwrap();
@@ -915,21 +992,22 @@ fn deserialize_nested_array(vec: &[u8]) -> Result<K, KolaError> {
                 unreachable!()
             }
 
-            list_array = ListArray::<i32>::new(
+            list_array = ListArray::<i32>::try_new(
                 ArrowDataType::List(Box::new(field)),
-                OffsetsBuffer::<i32>::try_from(&offsets_buf).unwrap(),
+                OffsetsBuffer::<i32>::try_from(&offsets_buf).map_err(decode_error)?,
                 array_box,
                 None,
-            );
+            )
+            .map_err(decode_error)?;
 
             Ok(K::Series(
-                Series::from_arrow(name.into(), list_array.boxed()).unwrap(),
+                Series::from_arrow(name.into(), list_array.boxed()).map_err(decode_error)?,
             ))
         }
         10 => {
             let array_box = create_lossy_utf8_array(offsets_buf.to_vec(), v8).boxed();
             Ok(K::Series(
-                Series::from_arrow(name.into(), array_box).unwrap(),
+                Series::from_arrow(name.into(), array_box).map_err(decode_error)?,
             ))
         }
         _ => unreachable!(),
@@ -994,49 +1072,59 @@ fn create_datetime(ns: i64) -> DateTime<Utc> {
     }
 }
 
-pub fn decompress(vec: &[u8], de_vec: &mut [u8], start_pos: usize) {
+pub fn decompress(vec: &[u8], de_vec: &mut [u8], start_pos: usize) -> Result<(), KolaError> {
+    let invalid = || decode_error("Invalid IPC compression stream");
     let mut d_pos: usize = 0;
-    // skip decompressed msg length
     let mut x_pos: usize = 4;
     let mut c_pos: usize = start_pos;
-    let mut x = [0usize; 256];
+    let mut x = [usize::MAX; 256];
     let mut n: u8 = 0;
-
     let mut i: u8 = 0;
+
     while d_pos < de_vec.len() {
         if i == 0 {
-            n = vec[c_pos];
+            n = *vec.get(c_pos).ok_or_else(invalid)?;
             c_pos += 1;
             i = 1;
         }
-        let mut r: usize = 0;
+        let mut extra = 0;
         if n & i != 0 {
-            let s = x[vec[c_pos] as usize];
-            c_pos += 1;
-            r = vec[c_pos] as usize;
-            c_pos += 1;
-            for j in 0..r + 2 {
-                de_vec[d_pos + j] = de_vec[s + j]
+            let pair = vec
+                .get(c_pos..)
+                .and_then(|rest| rest.get(..2))
+                .ok_or_else(invalid)?;
+            let source = x[pair[0] as usize];
+            c_pos += 2;
+            extra = usize::from(pair[1]);
+            let count = extra + 2;
+            if source >= d_pos || count > de_vec.len() - d_pos {
+                return Err(invalid());
+            }
+            // References may overlap the bytes being emitted.
+            for j in 0..count {
+                de_vec[d_pos + j] = de_vec[source + j];
             }
             d_pos += 2;
         } else {
-            de_vec[d_pos] = vec[c_pos];
+            de_vec[d_pos] = *vec.get(c_pos).ok_or_else(invalid)?;
             d_pos += 1;
             c_pos += 1;
         }
 
-        for i in x_pos..d_pos - 1 {
-            x[(de_vec[i] ^ de_vec[i + 1]) as usize] = i
+        for j in x_pos..d_pos - 1 {
+            x[(de_vec[j] ^ de_vec[j + 1]) as usize] = j;
         }
-
         x_pos = d_pos - 1;
-
         if n & i != 0 {
-            d_pos += r;
+            d_pos += extra;
             x_pos = d_pos;
         }
-        i <<= 1
+        i <<= 1;
     }
+    if c_pos != vec.len() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub fn compress(vec: Vec<u8>) -> Vec<u8> {
@@ -1046,10 +1134,10 @@ pub fn compress(vec: Vec<u8>) -> Vec<u8> {
         let mut c_vec = vec![0u8; vec.len() / 2];
         // compressed bytes start position
         let mut c_pos: usize;
-        if vec.len() > 4294967295 {
+        if vec.len() as u64 > u32::MAX as u64 {
             c_pos = 16;
             c_vec[2] = 2;
-            c_vec[(3 + 8)..(8 + 8)].copy_from_slice(&vec[3..8]);
+            c_vec[8..16].copy_from_slice(&(vec.len() as u64).to_le_bytes());
         } else {
             c_pos = 12;
             c_vec[2] = 1;
@@ -1119,80 +1207,88 @@ pub fn compress(vec: Vec<u8>) -> Vec<u8> {
         c_vec[n_pos] = n;
         c_vec[0] = vec[0];
         c_vec[1] = vec[1];
-        let c_len = u32::to_le_bytes(c_pos as u32);
-        c_vec[4..(4 + 4)].copy_from_slice(&c_len);
-        c_vec[3] = (c_pos >> 32) as u8;
+        let length_bytes = (c_pos as u64).to_le_bytes();
+        c_vec[4..8].copy_from_slice(&length_bytes[..4]);
+        c_vec[3] = length_bytes[4];
         c_vec.resize(c_pos, 0u8);
         c_vec
     }
 }
 
 pub fn serialize(k: &K) -> Result<Vec<u8>, KolaError> {
-    // items of a mixed list, table or dict calculate their own length
-    let k_length = if let K::MixedList(_) | K::DataFrame(_) | K::Dict(_) = k {
-        0
-    } else {
-        k.j6_len()?
+    serialize_with_prefix(k, &[])
+}
+
+pub(crate) fn serialize_with_prefix(k: &K, prefix: &[u8]) -> Result<Vec<u8>, KolaError> {
+    // Tables reserve their space after calculating the column layout.
+    let capacity = match k {
+        K::DataFrame(_) => prefix.len(),
+        _ => prefix.len() + k.j6_len()?,
     };
-    let mut vec: Vec<u8>;
+    let mut vec = Vec::with_capacity(capacity);
+    vec.extend_from_slice(prefix);
+    serialize_into(k, &mut vec)?;
+    Ok(vec)
+}
+
+fn vector_count(length: usize) -> Result<[u8; 4], KolaError> {
+    i32::try_from(length)
+        .map(i32::to_le_bytes)
+        .map_err(|_| KolaError::OverLengthErr())
+}
+
+fn serialize_char_vector(bytes: &[u8], vec: &mut Vec<u8>) -> Result<(), KolaError> {
+    let count = vector_count(bytes.len())?;
+    vec.extend_from_slice(&[10, 0]);
+    vec.extend_from_slice(&count);
+    vec.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn serialize_into(k: &K, vec: &mut Vec<u8>) -> Result<(), KolaError> {
     match k {
         K::Boolean(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[255, (*k as u8)]).unwrap();
         }
         K::Guid(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[254u8]).unwrap();
             vec.write_all(k.as_bytes()).unwrap();
         }
         K::U8(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[252, *k]).unwrap();
         }
         K::I16(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[251]).unwrap();
             vec.write_all(&NativeType::to_le_bytes(k)).unwrap();
         }
         K::I32(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[250]).unwrap();
             vec.write_all(&NativeType::to_le_bytes(k)).unwrap();
         }
         K::I64(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[249]).unwrap();
             vec.write_all(&NativeType::to_le_bytes(k)).unwrap();
         }
         K::F32(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[248]).unwrap();
             vec.write_all(&NativeType::to_le_bytes(k)).unwrap();
         }
         K::F64(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[247]).unwrap();
             vec.write_all(&NativeType::to_le_bytes(k)).unwrap();
         }
         K::Char(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[246, *k]).unwrap();
         }
         K::Symbol(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[245]).unwrap();
             vec.write_all(k.as_bytes()).unwrap();
             vec.write_all(&[0]).unwrap();
         }
-        K::String(k) => {
-            vec = Vec::with_capacity(k_length);
-            vec.write_all(&[10, 0]).unwrap();
-            vec.write_all(&(k.len() as u32).to_le_bytes()).unwrap();
-            vec.write_all(k.as_bytes()).unwrap();
-        }
+        K::String(s) => serialize_char_vector(s.as_bytes(), vec)?,
+        K::Bytes(bytes) => serialize_char_vector(bytes, vec)?,
         // to timestamp
         K::DateTime(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[244]).unwrap();
             let ns = match k.timestamp_nanos_opt() {
                 Some(ns) => ns.saturating_sub(NANOS_DIFF),
@@ -1202,113 +1298,138 @@ pub fn serialize(k: &K) -> Result<Vec<u8>, KolaError> {
         }
         // to date
         K::Date(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[242]).unwrap();
             let days = k.num_days_from_ce().saturating_sub(DAY_DIFF);
             vec.write_all(&days.to_le_bytes()).unwrap();
         }
         // to time
         K::Time(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[237]).unwrap();
             let milliseconds = k.num_seconds_from_midnight() * 1000 + k.nanosecond() / 1000000;
             vec.write_all(&(milliseconds as i32).to_le_bytes()).unwrap();
         }
         // to timespan
         K::Duration(k) => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[240]).unwrap();
             let ns = k.num_nanoseconds();
             vec.write_all(&(ns.unwrap_or(i64::MIN)).to_le_bytes())
                 .unwrap();
         }
         K::MixedList(l) => {
-            let vectors = l
-                .iter()
-                .map(serialize)
-                .collect::<Result<Vec<Vec<u8>>, KolaError>>()?;
-            let k_length = 6 + vectors.iter().map(|v| v.len()).sum::<usize>();
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[0, 0]).unwrap();
-            vec.write_all(&(l.len() as u32).to_le_bytes()).unwrap();
-            vectors.into_iter().for_each(|v| {
-                vec.write_all(&v).unwrap();
-            });
+            vec.extend_from_slice(&vector_count(l.len())?);
+            for value in l {
+                serialize_into(value, vec)?;
+            }
         }
         // to list
         K::Series(k) => {
-            vec = serialize_series(k, k_length)?;
+            serialize_series(k, |bytes| vec.extend_from_slice(bytes))?;
         }
         // to table
-        K::DataFrame(k) => {
-            let vectors = k
-                .columns()
-                .into_par_iter()
-                .map(|s| {
-                    let s = s.as_materialized_series();
-                    serialize_series(s, get_series_len(s)?)
-                })
-                .collect::<Result<Vec<Vec<u8>>, KolaError>>()?;
-            let column_names = k.get_column_names();
-            // 98 0 99 + symbol list(6) + values(6)
-            let k_length = 15
-                + column_names.iter().map(|s| s.len() + 1).sum::<usize>()
-                + vectors.iter().map(|v| v.len()).sum::<usize>();
-            vec = Vec::with_capacity(k_length);
-            let column_count = column_names.len() as i32;
-            vec.write_all(&[98, 0, 99, 11, 0]).unwrap();
-            vec.write_all(&column_count.to_le_bytes()).unwrap();
-            column_names.into_iter().for_each(|s| {
-                vec.write_all(s.as_bytes()).unwrap();
-                vec.write_all(&[0]).unwrap();
-            });
-            vec.write_all(&[0, 0]).unwrap();
-            vec.write_all(&column_count.to_le_bytes()).unwrap();
-            vectors.into_iter().for_each(|v| {
-                vec.write_all(&v).unwrap();
-            });
-        }
+        K::DataFrame(k) => serialize_table(k, vec)?,
         K::Operator(operator) => {
-            vec = vec![operator.k_type(), operator.code()];
+            vec.extend_from_slice(&[operator.k_type(), operator.code()]);
         }
         // to (::)
         K::Null => {
-            vec = Vec::with_capacity(k_length);
             vec.write_all(&[101, 0]).unwrap();
         }
         K::Dict(dict) => {
             let keys = dict.keys();
-            let length = keys.len() as i32;
-            if length == 0 {
+            if dict.is_empty() {
                 return Err(KolaError::Err("Not supported empty dictionary".to_string()));
-            };
-            let vectors = dict
-                .values()
-                .map(serialize)
-                .collect::<Result<Vec<Vec<u8>>, KolaError>>()?;
-            // 99 + symbol list(6) + values(6)
-            let k_length = 13
-                + dict.keys().map(|k| k.len() + 1).sum::<usize>()
-                + vectors.iter().map(|v| v.len()).sum::<usize>();
-            vec = Vec::with_capacity(k_length);
+            }
+            let count = vector_count(dict.len())?;
             vec.write_all(&[99, 11, 0]).unwrap();
-            vec.write_all(&length.to_le_bytes()).unwrap();
+            vec.extend_from_slice(&count);
             keys.into_iter().for_each(|k| {
                 vec.write_all(k.as_bytes()).unwrap();
                 vec.write_all(&[0]).unwrap();
             });
             vec.write_all(&[0, 0]).unwrap();
-            vec.write_all(&length.to_le_bytes()).unwrap();
-            vectors.into_iter().for_each(|v| {
-                vec.write_all(&v).unwrap();
-            });
+            vec.extend_from_slice(&count);
+            for value in dict.values() {
+                serialize_into(value, vec)?;
+            }
         }
     };
-    Ok(vec)
+    Ok(())
+}
+
+fn serialize_table(table: &DataFrame, vec: &mut Vec<u8>) -> Result<(), KolaError> {
+    let columns = table.columns();
+    let column_count = vector_count(columns.len())?;
+    let get_length = |column: &Column| get_series_len(column.as_materialized_series());
+    // String and categorical lengths require inspecting values, so parallelize layout for large tables too.
+    let lengths: Vec<usize> =
+        if use_parallel_columns(columns.len(), table.height().saturating_mul(columns.len())) {
+            columns
+                .par_iter()
+                .map(get_length)
+                .collect::<Result<Vec<_>, _>>()
+        } else {
+            columns.iter().map(get_length).collect()
+        }?;
+    let payload_len: usize = lengths.iter().sum();
+    let header_len = 15 + columns.iter().map(|c| c.name().len() + 1).sum::<usize>();
+    vec.reserve_exact(header_len + payload_len);
+    vec.extend_from_slice(&[98, 0, 99, 11, 0]);
+    vec.extend_from_slice(&column_count);
+    for column in columns {
+        vec.extend_from_slice(column.name().as_bytes());
+        vec.push(0);
+    }
+    vec.extend_from_slice(&[0, 0]);
+    vec.extend_from_slice(&column_count);
+
+    if use_parallel_columns(columns.len(), payload_len) {
+        let start = vec.len();
+        let mut spare = &mut vec.spare_capacity_mut()[..payload_len];
+        let destinations: Vec<_> = lengths
+            .into_iter()
+            .map(|len| {
+                let (dest, rest) = std::mem::take(&mut spare).split_at_mut(len);
+                spare = rest;
+                dest
+            })
+            .collect();
+        let complete = columns
+            .par_iter()
+            .zip(destinations)
+            .map(|(column, dest)| serialize_column(column.as_materialized_series(), dest))
+            .try_reduce(|| true, |a, b| Ok(a && b))?;
+        if complete {
+            // SAFETY: each worker initialized its entire disjoint slice before returning true.
+            unsafe { vec.set_len(start + payload_len) };
+            return Ok(());
+        }
+        // A size estimate can differ from the bytes emitted, e.g. a zero-width fixed array.
+        // Keep the written header and append the actual payload with the growable writer.
+    }
+    for column in columns {
+        serialize_series(column.as_materialized_series(), |bytes| {
+            vec.extend_from_slice(bytes)
+        })?;
+    }
+    Ok(())
+}
+
+fn serialize_column(series: &Series, mut dest: &mut [MaybeUninit<u8>]) -> Result<bool, KolaError> {
+    let mut overflow = false;
+    serialize_series(series, |bytes| {
+        if let Some((head, tail)) = std::mem::take(&mut dest).split_at_mut_checked(bytes.len()) {
+            head.write_copy_of_slice(bytes);
+            dest = tail;
+        } else {
+            overflow = true;
+        }
+    })?;
+    Ok(!overflow && dest.is_empty())
 }
 
 fn serialize_fixed_size_list<T: NativeType>(
-    vec: &mut Vec<u8>,
+    write: &mut impl FnMut(&[u8]),
     array: &FixedSizeListArray,
     k_type: u8,
     size: usize,
@@ -1331,14 +1452,13 @@ fn serialize_fixed_size_list<T: NativeType>(
         return;
     }
     for sub_v8 in v8.chunks_exact(size * k_size) {
-        vec.write_all(&[k_type, 0]).unwrap();
-        vec.write_all(&len_vec).unwrap();
-        vec.write_all(sub_v8).unwrap();
+        write(&[k_type, 0]);
+        write(&len_vec);
+        write(sub_v8);
     }
 }
 
-fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaError> {
-    let mut vec: Vec<u8> = Vec::with_capacity(k_length);
+fn serialize_series(series: &Series, mut write: impl FnMut(&[u8])) -> Result<(), KolaError> {
     let k_length = series.len();
     if k_length > i32::MAX as usize {
         return Err(KolaError::OverLengthErr());
@@ -1346,8 +1466,8 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
     let k_size: usize;
     match series.dtype() {
         PolarsDataType::Boolean => {
-            vec.write_all(&[1, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[1, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let ptr = series.to_physical_repr();
             let chunks = &ptr.bool().unwrap().chunks();
             chunks.iter().for_each(|array| {
@@ -1360,16 +1480,16 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 };
                 array.iter().for_each(|b| {
                     if b {
-                        vec.write_all(&[1u8]).unwrap();
+                        write(&[1u8]);
                     } else {
-                        vec.write_all(&[0u8]).unwrap();
+                        write(&[0u8]);
                     }
                 });
             })
         }
         PolarsDataType::UInt8 => {
-            vec.write_all(&[4, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[4, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let ptr = series.to_physical_repr();
             let chunks = &ptr.u8().unwrap().chunks();
             chunks.iter().for_each(|array| {
@@ -1381,13 +1501,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                         .values()
                 };
                 let v8 = unsafe { core::slice::from_raw_parts(array.as_ptr(), array.len()) };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Int16 => {
             k_size = 2;
-            vec.write_all(&[5, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[5, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let chunks = series.i16().unwrap();
             let chunks = if chunks.null_count() > 0 {
                 chunks.fill_null_with_values(i16::MIN).unwrap()
@@ -1405,13 +1525,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Int32 => {
             k_size = 4;
-            vec.write_all(&[6, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[6, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let chunks = series.i32().unwrap();
             let chunks = if chunks.null_count() > 0 {
                 chunks.fill_null_with_values(i32::MIN).unwrap()
@@ -1429,13 +1549,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Int64 => {
             k_size = 8;
-            vec.write_all(&[7, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[7, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let new_series: Series;
             let ptr = if series.null_count() > 0 {
                 new_series = series
@@ -1460,13 +1580,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Float32 => {
             k_size = 4;
-            vec.write_all(&[8, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[8, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let new_series: Series;
             let ptr = if series.null_count() > 0 {
                 new_series = series
@@ -1491,13 +1611,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Float64 => {
             k_size = 8;
-            vec.write_all(&[9, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[9, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let new_series: Series;
             let ptr = if series.null_count() > 0 {
                 new_series = series
@@ -1522,38 +1642,28 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::String => {
-            vec.write_all(&[0, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[0, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let ptr = series.to_physical_repr();
             let array = ptr.str().unwrap();
-            array.chunks().iter().for_each(|arr| {
-                let arr = &**arr;
-                let arr = unsafe { &*(arr as *const dyn Array as *const Utf8ViewArray) };
-                arr.into_iter().for_each(|s| {
-                    vec.write_all(&[10, 0]).unwrap();
-                    match s {
-                        Some(s) => {
-                            vec.write_all(&(s.len() as u32).to_le_bytes()).unwrap();
-                            let v8 =
-                                unsafe { core::slice::from_raw_parts(s.as_ptr().cast(), s.len()) };
-                            vec.write_all(v8).unwrap();
-                        }
-                        None => {
-                            vec.write_all(&[0, 0, 0, 0]).unwrap();
-                        }
-                    }
-                });
-            });
+            for chunk in array.downcast_iter() {
+                for s in chunk {
+                    write(&[10, 0]);
+                    let s = s.unwrap_or("");
+                    write(&vector_count(s.len())?);
+                    write(s.as_bytes());
+                }
+            }
         }
         PolarsDataType::Date => {
             // max date - 95026601
             k_size = 4;
-            vec.write_all(&[14, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[14, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let chunks = series.cast(&PolarsDataType::Int32).unwrap();
             let chunks = chunks.i32().unwrap();
             let chunks = if chunks.null_count() > 0 {
@@ -1583,7 +1693,7 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Datetime(unit, _) => {
@@ -1598,8 +1708,8 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
             match unit {
                 PolarTimeUnit::Milliseconds => {
                     // serialize as kdb datetime (type 15, f64 fractional days since 2000.01.01)
-                    vec.write_all(&[15, 0]).unwrap();
-                    vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+                    write(&[15, 0]);
+                    write(&(k_length as i32).to_le_bytes());
                     chunks.chunks().iter().for_each(|array| {
                         let buffer = unsafe {
                             array
@@ -1622,13 +1732,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                         let v8 = unsafe {
                             core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                         };
-                        vec.write_all(v8).unwrap();
+                        write(v8);
                     })
                 }
                 _ => {
                     // serialize as kdb timestamp (type 12, i64 nanoseconds)
-                    vec.write_all(&[12, 0]).unwrap();
-                    vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+                    write(&[12, 0]);
+                    write(&(k_length as i32).to_le_bytes());
                     let multiplier = match unit {
                         PolarTimeUnit::Nanoseconds => 1,
                         PolarTimeUnit::Microseconds => 1000,
@@ -1656,15 +1766,15 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                         let v8 = unsafe {
                             core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                         };
-                        vec.write_all(v8).unwrap();
+                        write(v8);
                     })
                 }
             }
         }
         PolarsDataType::Duration(_) => {
             k_size = 8;
-            vec.write_all(&[16, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[16, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let chunks = &series.cast(&PolarsDataType::Int64).unwrap();
             let chunks = chunks.i64().unwrap();
             let chunks = if chunks.null_count() > 0 {
@@ -1683,13 +1793,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Time => {
             k_size = 4;
-            vec.write_all(&[19, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[19, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let chunks = &series.cast(&PolarsDataType::Int64).unwrap();
             let chunks = chunks.i64().unwrap();
             let chunks = if chunks.null_count() > 0 {
@@ -1720,12 +1830,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                 let v8 = unsafe {
                     core::slice::from_raw_parts(array.as_ptr().cast(), array.len() * k_size)
                 };
-                vec.write_all(v8).unwrap();
+                write(v8);
             })
         }
         PolarsDataType::Array(data_type, size) => {
-            vec.write_all(&[0, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            let list_count = vector_count(*size)?;
+            write(&[0, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let chunks = series.array().unwrap().rechunk();
             let array = unsafe {
                 chunks.chunks()[0]
@@ -1743,34 +1854,35 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                             .unwrap_unchecked()
                             .values()
                     };
-                    let len_vec = (*size as i32).to_le_bytes();
                     for (i, b) in array.iter().enumerate() {
                         if i % size == 0 {
-                            vec.write_all(&[1, 0]).unwrap();
-                            vec.write_all(&len_vec).unwrap();
+                            write(&[1, 0]);
+                            write(&list_count);
                         }
                         if b {
-                            vec.write_all(&[1u8]).unwrap();
+                            write(&[1u8]);
                         } else {
-                            vec.write_all(&[0u8]).unwrap();
+                            write(&[0u8]);
                         }
                     }
                 }
-                PolarsDataType::UInt8 => serialize_fixed_size_list(&mut vec, array, 4, *size, 0u8),
+                PolarsDataType::UInt8 => {
+                    serialize_fixed_size_list(&mut write, array, 4, *size, 0u8)
+                }
                 PolarsDataType::Int16 => {
-                    serialize_fixed_size_list(&mut vec, array, 5, *size, i16::MIN)
+                    serialize_fixed_size_list(&mut write, array, 5, *size, i16::MIN)
                 }
                 PolarsDataType::Int32 => {
-                    serialize_fixed_size_list(&mut vec, array, 6, *size, i32::MIN)
+                    serialize_fixed_size_list(&mut write, array, 6, *size, i32::MIN)
                 }
                 PolarsDataType::Int64 => {
-                    serialize_fixed_size_list(&mut vec, array, 7, *size, i64::MIN)
+                    serialize_fixed_size_list(&mut write, array, 7, *size, i64::MIN)
                 }
                 PolarsDataType::Float32 => {
-                    serialize_fixed_size_list(&mut vec, array, 8, *size, f32::NAN)
+                    serialize_fixed_size_list(&mut write, array, 8, *size, f32::NAN)
                 }
                 PolarsDataType::Float64 => {
-                    serialize_fixed_size_list(&mut vec, array, 9, *size, f64::NAN)
+                    serialize_fixed_size_list(&mut write, array, 9, *size, f64::NAN)
                 }
                 _ => {
                     return Err(KolaError::NotSupportedPolarsNestedListTypeErr(
@@ -1780,8 +1892,8 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
             }
         }
         PolarsDataType::List(data_type) => {
-            vec.write_all(&[0, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[0, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let chunks = series.list().unwrap().rechunk();
             let list = unsafe {
                 chunks.chunks()[0]
@@ -1790,6 +1902,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     .unwrap_unchecked()
             };
             let offsets = list.offsets().as_ref();
+            if offsets[k_length] - offsets[0] > i64::from(i32::MAX)
+                && offsets
+                    .windows(2)
+                    .any(|pair| pair[1] - pair[0] > i64::from(i32::MAX))
+            {
+                return Err(KolaError::OverLengthErr());
+            }
             match data_type.as_ref() {
                 PolarsDataType::Boolean => {
                     let list = unsafe {
@@ -1802,14 +1921,13 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     for i in 0..k_length {
                         let start_offset = offsets[i] as usize;
                         let end_offset = offsets[i + 1] as usize;
-                        vec.write_all(&[1, 0]).unwrap();
-                        vec.write_all(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes())
-                            .unwrap();
+                        write(&[1, 0]);
+                        write(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes());
                         for j in start_offset..end_offset {
                             if list.get_bit(j) {
-                                vec.write_all(&[1u8]).unwrap();
+                                write(&[1u8]);
                             } else {
-                                vec.write_all(&[0u8]).unwrap();
+                                write(&[0u8]);
                             }
                         }
                     }
@@ -1826,10 +1944,9 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     for i in 0..k_length {
                         let start_offset = offsets[i] as usize;
                         let end_offset = offsets[i + 1] as usize;
-                        vec.write_all(&[4, 0]).unwrap();
-                        vec.write_all(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes())
-                            .unwrap();
-                        vec.write_all(&list[start_offset..end_offset]).unwrap();
+                        write(&[4, 0]);
+                        write(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes());
+                        write(&list[start_offset..end_offset]);
                     }
                 }
                 PolarsDataType::Int16 => {
@@ -1854,10 +1971,9 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     for i in 0..k_length {
                         let start_offset = k_size * offsets[i] as usize;
                         let end_offset = k_size * offsets[i + 1] as usize;
-                        vec.write_all(&[k_type, 0]).unwrap();
-                        vec.write_all(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes())
-                            .unwrap();
-                        vec.write_all(&v8[start_offset..end_offset]).unwrap();
+                        write(&[k_type, 0]);
+                        write(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes());
+                        write(&v8[start_offset..end_offset]);
                     }
                 }
                 PolarsDataType::Int32 => {
@@ -1882,10 +1998,9 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     for i in 0..k_length {
                         let start_offset = k_size * offsets[i] as usize;
                         let end_offset = k_size * offsets[i + 1] as usize;
-                        vec.write_all(&[k_type, 0]).unwrap();
-                        vec.write_all(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes())
-                            .unwrap();
-                        vec.write_all(&v8[start_offset..end_offset]).unwrap();
+                        write(&[k_type, 0]);
+                        write(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes());
+                        write(&v8[start_offset..end_offset]);
                     }
                 }
                 PolarsDataType::Int64 => {
@@ -1910,10 +2025,9 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     for i in 0..k_length {
                         let start_offset = k_size * offsets[i] as usize;
                         let end_offset = k_size * offsets[i + 1] as usize;
-                        vec.write_all(&[k_type, 0]).unwrap();
-                        vec.write_all(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes())
-                            .unwrap();
-                        vec.write_all(&v8[start_offset..end_offset]).unwrap();
+                        write(&[k_type, 0]);
+                        write(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes());
+                        write(&v8[start_offset..end_offset]);
                     }
                 }
                 PolarsDataType::Float32 => {
@@ -1938,10 +2052,9 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     for i in 0..k_length {
                         let start_offset = k_size * offsets[i] as usize;
                         let end_offset = k_size * offsets[i + 1] as usize;
-                        vec.write_all(&[k_type, 0]).unwrap();
-                        vec.write_all(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes())
-                            .unwrap();
-                        vec.write_all(&v8[start_offset..end_offset]).unwrap();
+                        write(&[k_type, 0]);
+                        write(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes());
+                        write(&v8[start_offset..end_offset]);
                     }
                 }
                 PolarsDataType::Float64 => {
@@ -1966,10 +2079,9 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
                     for i in 0..k_length {
                         let start_offset = k_size * offsets[i] as usize;
                         let end_offset = k_size * offsets[i + 1] as usize;
-                        vec.write_all(&[k_type, 0]).unwrap();
-                        vec.write_all(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes())
-                            .unwrap();
-                        vec.write_all(&v8[start_offset..end_offset]).unwrap();
+                        write(&[k_type, 0]);
+                        write(&((offsets[i + 1] - offsets[i]) as i32).to_le_bytes());
+                        write(&v8[start_offset..end_offset]);
                     }
                 }
                 _ => {
@@ -1980,45 +2092,37 @@ fn serialize_series(series: &Series, k_length: usize) -> Result<Vec<u8>, KolaErr
             }
         }
         PolarsDataType::Categorical(_, _) => {
-            vec.write_all(&[11, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[11, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let cat = series.cat32().unwrap();
-            cat.iter_str()
-                .map(|s| {
-                    if let Some(s) = s {
-                        [s.as_bytes(), &[0u8]].concat()
-                    } else {
-                        vec![0u8]
-                    }
-                })
-                .for_each(|v| {
-                    vec.write_all(&v).unwrap();
-                });
+            for symbol in cat.iter_str() {
+                write(symbol.unwrap_or("").as_bytes());
+                write(&[0]);
+            }
         }
         PolarsDataType::Binary => {
-            vec.write_all(&[2, 0]).unwrap();
-            vec.write_all(&(k_length as i32).to_le_bytes()).unwrap();
+            write(&[2, 0]);
+            write(&(k_length as i32).to_le_bytes());
             let array = series.binary().unwrap();
             array.chunks().iter().for_each(|arr| {
                 let arr = &**arr;
                 let arr = unsafe { &*(arr as *const dyn Array as *const BinaryViewArray) };
                 arr.into_iter().for_each(|b| match b {
                     Some(b) => {
-                        vec.write_all(b).unwrap();
+                        write(b);
                     }
                     None => {
-                        vec.write_all(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-                            .unwrap();
+                        write(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
                     }
                 });
             });
         }
         PolarsDataType::Null if k_length == 0 => {
-            vec.write_all(&[0, 0, 0, 0, 0, 0]).unwrap();
+            write(&[0, 0, 0, 0, 0, 0]);
         }
         _ => return Err(KolaError::NotSupportedSeriesTypeErr(series.dtype().clone())),
     }
-    Ok(vec)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2041,7 +2145,7 @@ mod tests {
         .to_vec();
         let length = u32::from_le_bytes(vec[0..4].try_into().unwrap());
         let mut de_vec = vec![0; (length - 8) as usize];
-        decompress(&vec, &mut de_vec, 4);
+        decompress(&vec, &mut de_vec, 4).unwrap();
         let mut expected_vec = [1u8; 2006].to_vec();
         expected_vec[1] = 0;
         expected_vec[2] = 208;
@@ -2642,16 +2746,28 @@ mod tests {
 
     #[test]
     fn deserialize_and_serialize_float_nested_list() {
-        let vec = [
-            0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0, 0, 9, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 127, 9, 0,
-            2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 240, 255,
-        ]
-        .to_vec();
-        let k = deserialize(&vec, &mut 0, false).unwrap();
+        let mut vec = vec![0, 0, 3, 0, 0, 0];
+        for row in [
+            [].as_slice(),
+            &[f64::INFINITY],
+            &[1.0, f64::NAN, f64::NEG_INFINITY],
+        ] {
+            vec.extend_from_slice(&[9, 0]);
+            vec.extend_from_slice(&(row.len() as u32).to_le_bytes());
+            vec.extend(row.iter().flat_map(|value| value.to_le_bytes()));
+        }
+        let mut pos = 0;
+        let k = deserialize(&vec, &mut pos, false).unwrap();
+        assert_eq!(pos, vec.len());
         let k_type = vec[6];
         let name = K_TYPE_NAME[k_type as usize];
-        let offsets = OffsetsBuffer::<i32>::try_from([0, 0, 1, 3].to_vec()).unwrap();
-        let array = Float64Array::from([Some(f64::INFINITY), Some(1.0), Some(f64::NEG_INFINITY)]);
+        let offsets = OffsetsBuffer::<i32>::try_from([0, 0, 1, 4].to_vec()).unwrap();
+        let array = Float64Array::from([
+            Some(f64::INFINITY),
+            Some(1.0),
+            None,
+            Some(f64::NEG_INFINITY),
+        ]);
         let field = create_field(k_type, name).unwrap();
         let expect = Series::from_arrow(
             name.into(),
@@ -3312,6 +3428,66 @@ mod tests {
             .unwrap();
         let expect = Series::new("string".into(), ["a\u{FFFD}", "bc"]);
         assert_eq!(series, expect);
+    }
+
+    #[test]
+    fn deserialize_symbols_preserves_lossy_utf8_and_empty_values() {
+        let wire = [11, 0, 4, 0, 0, 0, 0, 65, 255, 0, 195, 169, 0, 65, 255, 0];
+        let series = Series::try_from(deserialize(&wire, &mut 0, false).unwrap()).unwrap();
+        let symbols: Vec<_> = series.cat32().unwrap().iter_str().collect();
+        assert_eq!(
+            symbols,
+            [Some(""), Some("A\u{FFFD}"), Some("é"), Some("A\u{FFFD}")]
+        );
+    }
+
+    #[test]
+    fn parallel_table_preserves_ipc_bytes_and_column_order() {
+        use crate::{io::generate_j6_ipc_msg, types::MsgType};
+
+        let rows = 8193;
+        let depth = Series::new(
+            "depth".into(),
+            (0..rows)
+                .map(|i| (i % 2 == 0).then_some(i as i64))
+                .collect::<Vec<_>>(),
+        );
+        let categories = Categories::global();
+        let symbols = Series::new("sym".into(), vec!["a"; rows])
+            .cast(&PolarsDataType::Categorical(
+                categories.clone(),
+                categories.mapping(),
+            ))
+            .unwrap();
+        let notes = Series::new(
+            "note".into(),
+            (0..rows)
+                .map(|i| if i % 2 == 0 { "é" } else { "" })
+                .collect::<Vec<_>>(),
+        );
+        let table =
+            DataFrame::new_infer_height(vec![depth.into(), symbols.into(), notes.into()]).unwrap();
+        let encode_and_decode = || {
+            let frame =
+                generate_j6_ipc_msg(MsgType::Sync, false, K::DataFrame(table.clone())).unwrap();
+            assert_eq!(frame[..4], [1, 1, 0, 0]);
+            assert_eq!(
+                u32::from_le_bytes(frame[4..8].try_into().unwrap()) as usize,
+                frame.len()
+            );
+            let decoded = deserialize(&frame, &mut 8, false).unwrap();
+            assert_eq!(decoded, K::DataFrame(table.clone()));
+            frame
+        };
+        let pool = |n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+        };
+        let serial = pool(1).install(encode_and_decode);
+        let parallel = pool(4).install(encode_and_decode);
+        assert_eq!(serial, parallel);
     }
 
     #[test]

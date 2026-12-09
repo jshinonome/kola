@@ -142,6 +142,9 @@ pub enum MsgType {
     Response = 2,
 }
 
+/// Maximum depth of an IPC value, including its outermost value.
+pub const MAX_IPC_NESTING: usize = 64;
+
 #[derive(Debug, PartialEq)]
 pub enum K {
     Boolean(bool),
@@ -155,6 +158,8 @@ pub enum K {
     Char(u8),
     Symbol(String),
     String(String),
+    /// Raw bytes carried in a q character vector.
+    Bytes(Vec<u8>),
     DateTime(DateTime<Utc>),   // datetime, timestamp
     Date(NaiveDate),           // date
     Time(NaiveTime),           // time, minute, second
@@ -182,17 +187,12 @@ impl K {
             K::Char(_) => Ok(2),
             K::Symbol(k) => Ok(k.len() + 2),
             K::String(k) => Ok(k.len() + 6),
+            K::Bytes(k) => Ok(k.len() + 6),
             K::DateTime(_) => Ok(9),
             K::Date(_) => Ok(5),
             K::Time(_) => Ok(5),
             K::Duration(_) => Ok(9),
-            K::MixedList(l) => {
-                let lens = l
-                    .iter()
-                    .map(|k| k.j6_len())
-                    .collect::<Result<Vec<_>, KolaError>>();
-                Ok(lens?.into_iter().sum::<usize>() + 6)
-            }
+            K::MixedList(l) => l.iter().try_fold(6, |len, k| Ok(len + k.j6_len()?)),
             K::Series(series) => get_series_len(series),
             K::DataFrame(df) => {
                 // 98 0 99 + symbol list(6) + values(6)
@@ -280,7 +280,7 @@ impl K {
             K::Duration(_) => -10,
             K::F32(_) => -11,
             K::F64(_) => -12,
-            K::String(_) => -13,
+            K::String(_) | K::Bytes(_) => -13,
             K::Symbol(_) => -14,
             K::MixedList(_) => 90,
             K::Dict(_) => 91,
@@ -338,7 +338,11 @@ pub(crate) fn get_series_len(series: &Series) -> Result<usize, KolaError> {
         PolarsDataType::String => {
             let ptr = series.to_physical_repr();
             let array = ptr.str().unwrap();
-            let str_size: usize = array.par_iter().map(|s| s.unwrap_or("").len()).sum();
+            let str_size: usize = if length >= 4096 {
+                array.par_iter().map(|s| s.unwrap_or("").len()).sum()
+            } else {
+                array.iter().map(|s| s.unwrap_or("").len()).sum()
+            };
             Ok(str_size + 6 * length + 6)
         }
         PolarsDataType::List(data_type) => {

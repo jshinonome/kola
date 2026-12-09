@@ -1,7 +1,4 @@
-use std::fs::File;
-use std::io::Cursor;
-use std::io::{self, BufReader, Read, Write};
-use std::str;
+use std::io::Read;
 
 use lz4_flex::frame::FrameDecoder;
 use polars::frame::DataFrame;
@@ -11,69 +8,126 @@ use crate::errors::KolaError;
 use crate::serde6;
 use crate::types::{MsgType, K};
 
+const COMPRESSED_MAGIC: &[u8] = b"kxzipped";
+const FOOTER_HEADER_BYTES: usize = 32;
+const BLOCK_METADATA_BYTES: usize = 8;
+
+fn invalid_table(message: impl ToString) -> KolaError {
+    KolaError::DeserializationErr(message.to_string())
+}
+
 pub fn read_j6_binary_table(path: &str) -> Result<DataFrame, KolaError> {
-    let f = File::open(path).map_err(KolaError::IOError)?;
-    let mut reader = BufReader::new(f);
-    let mut buffer = Vec::new();
-    reader
-        .read_to_end(&mut buffer)
-        .map_err(KolaError::IOError)?;
-    if buffer[0..8] == vec![107u8, 120, 122, 105, 112, 112, 101, 100] {
+    let mut buffer = std::fs::read(path)?;
+    if buffer.starts_with(COMPRESSED_MAGIC) {
         buffer = unzip(&buffer)?;
     }
-    match serde6::deserialize(&buffer, &mut 2, false)? {
-        K::DataFrame(k) => Ok(k),
-        _ => Err(KolaError::Err("Not a table".to_owned())),
+    let payload = buffer
+        .get(2..)
+        .ok_or_else(|| invalid_table("Incomplete q table header"))?;
+    match deserialize_j6(payload)? {
+        K::DataFrame(table) => Ok(table),
+        _ => Err(invalid_table("Not a table")),
     }
+}
+
+fn footer_size(block_count: usize) -> Result<usize, KolaError> {
+    block_count
+        .checked_mul(BLOCK_METADATA_BYTES)
+        .and_then(|size| size.checked_add(FOOTER_HEADER_BYTES + size_of::<u64>()))
+        .ok_or_else(|| invalid_table("Invalid q compressed table block count"))
 }
 
 pub fn unzip(buf: &[u8]) -> Result<Vec<u8>, KolaError> {
-    let block_num = usize::from_le_bytes(buf[buf.len() - 8..].try_into().unwrap());
-    let footer_index = buf.len() - (block_num + 5) * 8;
-    match buf[footer_index + 4] {
-        4 => Ok(unzip_lz4(buf, footer_index, block_num)),
-        _ => Err(KolaError::Err(format!(
-            "Not supported compression algo - {0}",
-            buf[footer_index + 4]
-        ))),
+    if !buf.starts_with(COMPRESSED_MAGIC) {
+        return Err(invalid_table("Invalid q compressed table header"));
     }
+    if buf.len() < COMPRESSED_MAGIC.len() + FOOTER_HEADER_BYTES + size_of::<u64>() {
+        return Err(invalid_table("Incomplete q compressed table footer"));
+    }
+    let block_count = usize::try_from(u64::from_le_bytes(*buf.last_chunk::<8>().unwrap()))
+        .map_err(invalid_table)?;
+    let footer_index = buf
+        .len()
+        .checked_sub(footer_size(block_count)?)
+        .filter(|index| *index >= COMPRESSED_MAGIC.len())
+        .ok_or_else(|| invalid_table("Incomplete q compressed table footer"))?;
+    unzip_lz4(buf, footer_index, block_count)
 }
 
-pub fn unzip_lz4(buf: &[u8], footer_index: usize, block_num: usize) -> Vec<u8> {
-    let footer = &buf[footer_index..];
-    // let compress_level = footer[5];
-    let block_size = usize::from_le_bytes(footer[24..32].try_into().unwrap());
-    let zipped_size =
-        usize::from_le_bytes(footer[16..24].try_into().unwrap()) + 19 + block_size * 4 - 8;
-    let unzipped_size = usize::from_le_bytes(footer[8..16].try_into().unwrap());
-    let mut zipped_bytes: Vec<u8> = Vec::with_capacity(zipped_size);
-    // magic word 0x04224D18
-    // fix config 0x68
-    zipped_bytes.write_all(&[4u8, 34, 77, 24, 104]).unwrap();
-    // block size config 0x40 16, 0x50 18, 0x60 20, 0x70 22
-    zipped_bytes
-        .write_all(&[((block_size.ilog2() / 2 - 4) * 16) as u8])
-        .unwrap();
-    zipped_bytes.write_all(&footer[8..16]).unwrap();
-    let chuck_sum = xxh32::xxh32(&zipped_bytes[4..], 0).to_le_bytes();
-    zipped_bytes.write_all(&chuck_sum[1..2]).unwrap();
-    let mut block_start_index = 8;
-    for i in 0..block_num {
-        let size = u32::from_le_bytes(footer[32 + i * 8..36 + i * 8].try_into().unwrap()) as usize;
-        zipped_bytes
-            .write_all(&footer[32 + i * 8..36 + i * 8])
-            .unwrap();
-        zipped_bytes
-            .write_all(&buf[block_start_index..block_start_index + size])
-            .unwrap();
-        block_start_index += size;
+pub fn unzip_lz4(
+    buf: &[u8],
+    footer_index: usize,
+    block_count: usize,
+) -> Result<Vec<u8>, KolaError> {
+    let (data, footer) = buf
+        .split_at_checked(footer_index)
+        .filter(|(data, _)| data.starts_with(COMPRESSED_MAGIC))
+        .ok_or_else(|| invalid_table("Invalid q compressed table bounds"))?;
+    if footer.len() != footer_size(block_count)? {
+        return Err(invalid_table("Invalid q compressed table footer length"));
     }
-    zipped_bytes.write_all(&[0, 0, 0, 0]).unwrap();
-    let reader = Cursor::new(zipped_bytes);
-    let mut rdr = FrameDecoder::new(reader);
-    let mut unzipped_bytes: Vec<u8> = Vec::with_capacity(unzipped_size);
-    io::copy(&mut rdr, &mut unzipped_bytes).unwrap();
-    unzipped_bytes
+    if footer[4] != 4 {
+        return Err(invalid_table(format!(
+            "Unsupported q compression algorithm {}",
+            footer[4]
+        )));
+    }
+    let uncompressed_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+    let block_size = u64::from_le_bytes(footer[24..32].try_into().unwrap());
+    if !block_size.is_power_of_two() || !(4096..=4_194_304).contains(&block_size) {
+        return Err(invalid_table("Invalid q compression block size"));
+    }
+    if uncompressed_len > (block_count as u64).saturating_mul(block_size)
+        || usize::try_from(uncompressed_len).is_err()
+    {
+        return Err(invalid_table("Invalid q compressed table unpacked size"));
+    }
+
+    // Rebuild the LZ4 frame using the smallest supported block limit that fits.
+    let block_descriptor = match block_size {
+        0..=65_536 => 0x40,
+        65_537..=262_144 => 0x50,
+        262_145..=1_048_576 => 0x60,
+        _ => 0x70,
+    };
+    let mut frame = Vec::new();
+    let mut data = &data[COMPRESSED_MAGIC.len()..];
+    let frame_capacity = data
+        .len()
+        .checked_add(block_count * 4 + 19)
+        .ok_or_else(|| invalid_table("Invalid q compressed table frame size"))?;
+    frame
+        .try_reserve_exact(frame_capacity)
+        .map_err(invalid_table)?;
+    frame.extend_from_slice(&[4, 34, 77, 24, 0x68, block_descriptor]);
+    frame.extend_from_slice(&uncompressed_len.to_le_bytes());
+    frame.push((xxh32::xxh32(&frame[4..], 0) >> 8) as u8);
+    for block in footer[FOOTER_HEADER_BYTES..footer.len() - size_of::<u64>()]
+        .chunks_exact(BLOCK_METADATA_BYTES)
+    {
+        let length = u32::from_le_bytes(block[..4].try_into().unwrap());
+        let stored_len = (length & 0x7fff_ffff) as usize;
+        let (payload, rest) = data
+            .split_at_checked(stored_len)
+            .filter(|(payload, _)| !payload.is_empty())
+            .ok_or_else(|| invalid_table("Incomplete q compressed table block"))?;
+        frame.extend_from_slice(&block[..4]);
+        frame.extend_from_slice(payload);
+        data = rest;
+    }
+    frame.extend_from_slice(&[0; 4]);
+
+    let mut unzipped = Vec::new();
+    FrameDecoder::new(frame.as_slice())
+        .take(uncompressed_len.saturating_add(1))
+        .read_to_end(&mut unzipped)
+        .map_err(invalid_table)?;
+    if unzipped.len() as u64 != uncompressed_len {
+        return Err(invalid_table(
+            "Unpacked q table size differs from its footer",
+        ));
+    }
+    Ok(unzipped)
 }
 
 pub fn generate_j6_ipc_msg(
@@ -81,13 +135,10 @@ pub fn generate_j6_ipc_msg(
     enable_compression: bool,
     k: K,
 ) -> Result<Vec<u8>, KolaError> {
-    let body = serde6::serialize(&k)?;
-    let length = body.len() + 8;
-    let mut vec: Vec<u8> = Vec::with_capacity(length);
-    let length_ext = (length >> 32) as u8;
-    vec.write_all(&[1, msg_type as u8, 0, length_ext]).unwrap();
-    vec.write_all(&(length as u32).to_le_bytes()).unwrap();
-    vec.write_all(&body).unwrap();
+    let mut vec = serde6::serialize_with_prefix(&k, &[1, msg_type as u8, 0, 0, 0, 0, 0, 0])?;
+    let length = vec.len();
+    vec[3] = (length >> 32) as u8;
+    vec[4..8].copy_from_slice(&(length as u32).to_le_bytes());
     if enable_compression {
         Ok(serde6::compress(vec))
     } else {

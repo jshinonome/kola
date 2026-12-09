@@ -1,7 +1,7 @@
 import polars as pl
 
 Boolean = pl.Boolean
-Guid = pl.Array(pl.Binary, 16)
+Guid = pl.Binary
 Byte = pl.UInt8
 Short = pl.Int16
 Int = pl.Int32
@@ -19,20 +19,20 @@ Time = pl.Time
 
 
 __all__ = [
-    Boolean,
-    Guid,
-    Byte,
-    Short,
-    Int,
-    Long,
-    Real,
-    Float,
-    Char,
-    String,
-    Symbol,
-    Timestamp,
-    Date,
-    Datetime,
-    Timespan,
-    Time,
+    "Boolean",
+    "Guid",
+    "Byte",
+    "Short",
+    "Int",
+    "Long",
+    "Real",
+    "Float",
+    "Char",
+    "String",
+    "Symbol",
+    "Timestamp",
+    "Date",
+    "Datetime",
+    "Timespan",
+    "Time",
 ]
