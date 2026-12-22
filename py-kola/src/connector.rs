@@ -41,9 +41,21 @@ impl KolaConnector {
         }
     }
 
-    fn execute(&mut self, py: Python, expr: &str, args: Bound<PyTuple>) -> PyResult<Py<PyAny>> {
+    fn execute(
+        &mut self,
+        py: Python,
+        expr: &str,
+        args: Bound<PyTuple>,
+        as_symbol: bool,
+    ) -> PyResult<Py<PyAny>> {
         let args = cast_to_k_vec(args)?;
-        let k = py.detach(move || self.q.execute(expr, &args));
+        let k = py.detach(move || {
+            if as_symbol {
+                self.q.execute_symbol(expr, &args)
+            } else {
+                self.q.execute(expr, &args)
+            }
+        });
         let k = match k {
             Ok(k) => k,
             Err(e) => return Err(PyKolaError::from(e).into()),
@@ -51,10 +63,22 @@ impl KolaConnector {
         cast_k_to_py(py, k)
     }
 
-    fn execute_async(&mut self, py: Python, expr: &str, args: Bound<PyTuple>) -> PyResult<()> {
+    fn execute_async(
+        &mut self,
+        py: Python,
+        expr: &str,
+        args: Bound<PyTuple>,
+        as_symbol: bool,
+    ) -> PyResult<()> {
         let args = cast_to_k_vec(args)?;
-        py.detach(move || self.q.execute_async(expr, &args))
-            .map_err(|err| PyKolaError::from(err).into())
+        py.detach(move || {
+            if as_symbol {
+                self.q.execute_async_symbol(expr, &args)
+            } else {
+                self.q.execute_async(expr, &args)
+            }
+        })
+        .map_err(|err| PyKolaError::from(err).into())
     }
 }
 
@@ -154,14 +178,26 @@ impl KolaConnector {
         })
     }
 
-    #[pyo3(signature = (expr, *args))]
-    pub fn sync(&mut self, py: Python, expr: &str, args: Bound<PyTuple>) -> PyResult<Py<PyAny>> {
-        self.execute(py, expr, args)
+    #[pyo3(signature = (expr, *args, as_symbol = false))]
+    pub fn sync(
+        &mut self,
+        py: Python,
+        expr: &str,
+        args: Bound<PyTuple>,
+        as_symbol: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.execute(py, expr, args, as_symbol)
     }
 
-    #[pyo3(signature = (expr, *args))]
-    pub fn asyn(&mut self, py: Python, expr: &str, args: Bound<PyTuple>) -> PyResult<()> {
-        self.execute_async(py, expr, args)
+    #[pyo3(signature = (expr, *args, as_symbol = false))]
+    pub fn asyn(
+        &mut self,
+        py: Python,
+        expr: &str,
+        args: Bound<PyTuple>,
+        as_symbol: bool,
+    ) -> PyResult<()> {
+        self.execute_async(py, expr, args, as_symbol)
     }
 
     pub fn receive(&mut self, py: Python) -> PyResult<Py<PyAny>> {

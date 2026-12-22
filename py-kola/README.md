@@ -86,6 +86,18 @@ conn.sync(
 )
 ```
 
+Pass `as_symbol=True` to send the first string as a q symbol. This is useful
+when calling a named server function or when an IPC handler expects a symbol.
+
+```python
+conn.sync(".api.lookup", "trade", as_symbol=True)
+conn.asyn("upsert", "trade", pl_df, as_symbol=True)
+```
+
+With arguments, the symbol is the first item in the IPC list. Without
+arguments, the payload is the symbol atom itself. The default is
+`as_symbol=False` for text queries and lambdas.
+
 ### Send DataFrame
 
 ```python

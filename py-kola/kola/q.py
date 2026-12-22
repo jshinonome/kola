@@ -63,16 +63,16 @@ class Q(object):
                 time.sleep(delay)
                 attempt += 1
 
-    def sync(self, expr: str, *args) -> Any:
+    def sync(self, expr: str, *args, as_symbol: bool = False) -> Any:
         if self.retries > 0:
             self._retry_io(self.connect)
         # A lost response doesn't tell us whether q executed the request.
-        return self.q.sync(expr, *args)
+        return self.q.sync(expr, *args, as_symbol=as_symbol)
 
-    def asyn(self, expr: str, *args):
+    def asyn(self, expr: str, *args, as_symbol: bool = False) -> None:
         if self.retries > 0:
             self._retry_io(self.connect)
-        return self.q.asyn(expr, *args)
+        self.q.asyn(expr, *args, as_symbol=as_symbol)
 
     def receive(self) -> Any:
         reconnect = False

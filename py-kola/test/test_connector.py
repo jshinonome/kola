@@ -14,7 +14,8 @@ def test_async_call_propagates_connection_error():
 
 
 @pytest.mark.parametrize("method", ["sync", "asyn"])
-def test_does_not_replay_query_after_an_io_error(method, monkeypatch):
+@pytest.mark.parametrize("as_symbol", [False, True])
+def test_does_not_replay_query_after_an_io_error(method, as_symbol, monkeypatch):
     conn = Q("localhost", 5000, retries=2)
     conn.q = Mock()
     operation = getattr(conn.q, method)
@@ -23,10 +24,10 @@ def test_does_not_replay_query_after_an_io_error(method, monkeypatch):
     monkeypatch.setattr("kola.q.time.sleep", backoff)
 
     with pytest.raises(KolaIOError, match="connection lost"):
-        getattr(conn, method)("update")
+        getattr(conn, method)("update", as_symbol=as_symbol)
 
     conn.q.connect.assert_called_once()
-    operation.assert_called_once_with("update")
+    operation.assert_called_once_with("update", as_symbol=as_symbol)
     backoff.assert_not_called()
 
 

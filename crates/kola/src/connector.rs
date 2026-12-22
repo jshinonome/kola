@@ -265,6 +265,16 @@ impl Connector {
     }
 
     pub fn send(&mut self, msg_type: MsgType, expr: &str, args: &[K]) -> Result<(), KolaError> {
+        self.send_request(msg_type, expr, args, false)
+    }
+
+    fn send_request(
+        &mut self,
+        msg_type: MsgType,
+        expr: &str,
+        args: &[K],
+        as_symbol: bool,
+    ) -> Result<(), KolaError> {
         let capability = self
             .negotiated_capability
             .ok_or_else(KolaError::NotConnectedErr)?;
@@ -281,12 +291,23 @@ impl Connector {
             ));
         }
 
-        let expr = expr.trim();
-        let expr_len = i32::try_from(expr.len()).map_err(|_| KolaError::OverLengthErr())?;
+        let expr = if as_symbol { expr } else { expr.trim() };
+        let expr_len = if as_symbol {
+            if expr.as_bytes().contains(&0) {
+                return Err(KolaError::NotAbleToSerializeErr(
+                    "IPC symbol contains a NUL byte".into(),
+                ));
+            }
+            None
+        } else {
+            Some(i32::try_from(expr.len()).map_err(|_| KolaError::OverLengthErr())?)
+        };
         let mut parts = Vec::with_capacity(args.len());
-        let is_lambda = !args.is_empty() && expr.starts_with('{') && expr.ends_with('}');
+        let is_lambda =
+            !as_symbol && !args.is_empty() && expr.starts_with('{') && expr.ends_with('}');
+        let expr_overhead = if as_symbol { 2 } else { 6 };
         let prefix_len = HEADER_BYTES
-            + 6
+            + expr_overhead
             + expr.len()
             + if args.is_empty() {
                 0
@@ -325,9 +346,15 @@ impl Connector {
                 prefix.extend_from_slice(&[100, 0]);
             }
         }
-        prefix.extend_from_slice(&[10, 0]);
-        prefix.extend_from_slice(&expr_len.to_le_bytes());
-        prefix.extend_from_slice(expr.as_bytes());
+        if let Some(expr_len) = expr_len {
+            prefix.extend_from_slice(&[10, 0]);
+            prefix.extend_from_slice(&expr_len.to_le_bytes());
+            prefix.extend_from_slice(expr.as_bytes());
+        } else {
+            prefix.push(245);
+            prefix.extend_from_slice(expr.as_bytes());
+            prefix.push(0);
+        }
 
         let result = if compress_frame {
             for body in parts {
@@ -452,10 +479,19 @@ impl Connector {
     }
 
     pub fn execute(&mut self, expr: &str, args: &[K]) -> Result<K, KolaError> {
+        self.execute_request(expr, args, false)
+    }
+
+    /// Send a synchronous request with a symbol as the request head.
+    pub fn execute_symbol(&mut self, symbol: &str, args: &[K]) -> Result<K, KolaError> {
+        self.execute_request(symbol, args, true)
+    }
+
+    fn execute_request(&mut self, expr: &str, args: &[K], as_symbol: bool) -> Result<K, KolaError> {
         if self.stream.is_none() {
             self.connect()?;
         }
-        self.send(MsgType::Sync, expr, args)?;
+        self.send_request(MsgType::Sync, expr, args, as_symbol)?;
         loop {
             let frame = self.read_frame()?;
             match frame.kind {
@@ -486,10 +522,24 @@ impl Connector {
     }
 
     pub fn execute_async(&mut self, expr: &str, args: &[K]) -> Result<(), KolaError> {
+        self.execute_async_request(expr, args, false)
+    }
+
+    /// Send an asynchronous request with a symbol as the request head.
+    pub fn execute_async_symbol(&mut self, symbol: &str, args: &[K]) -> Result<(), KolaError> {
+        self.execute_async_request(symbol, args, true)
+    }
+
+    fn execute_async_request(
+        &mut self,
+        expr: &str,
+        args: &[K],
+        as_symbol: bool,
+    ) -> Result<(), KolaError> {
         if self.stream.is_none() {
             self.connect()?;
-        };
-        self.send(MsgType::Async, expr, args)
+        }
+        self.send_request(MsgType::Async, expr, args, as_symbol)
     }
 }
 
@@ -500,11 +550,12 @@ mod tests {
     use polars::prelude::{NamedFrom, Series};
     use rustls::client::danger::ServerCertVerifier;
     use std::io::Cursor;
+    use std::sync::Mutex;
 
     #[derive(Default)]
     struct MemoryStream {
         input: Cursor<Vec<u8>>,
-        output: Vec<u8>,
+        output: Arc<Mutex<Vec<u8>>>,
     }
 
     impl IoRead for MemoryStream {
@@ -515,7 +566,7 @@ mod tests {
 
     impl IoWrite for MemoryStream {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.output.write(buf)
+            self.output.lock().unwrap().write(buf)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -537,7 +588,54 @@ mod tests {
             ..MemoryStream::default()
         };
         assert_eq!(connector.auth(&mut stream).unwrap(), 3);
-        assert_eq!(stream.output, b"user:pass\x05\0");
+        assert_eq!(*stream.output.lock().unwrap(), b"user:pass\x05\0");
+    }
+
+    #[test]
+    fn symbol_requests_encode_the_symbol_as_the_request_head() {
+        let mut connector = Connector::new("localhost", 5000, "", "", false, 0, 5);
+        let output = Arc::new(Mutex::new(Vec::new()));
+        connector.negotiated_capability = Some(3);
+        connector.stream = Some(Box::new(MemoryStream {
+            input: Cursor::new(generate_j6_ipc_msg(MsgType::Response, false, K::I64(42)).unwrap()),
+            output: Arc::clone(&output),
+        }));
+
+        assert_eq!(
+            connector
+                .execute_symbol(".api.lookup", &[K::I64(7)])
+                .unwrap(),
+            K::I64(42)
+        );
+        connector
+            .execute_async_symbol(".api.update", &[K::Symbol("trade".into())])
+            .unwrap();
+        connector.execute_async_symbol("status", &[]).unwrap();
+        assert!(matches!(
+            connector.execute_async_symbol("bad\0name", &[]),
+            Err(KolaError::NotAbleToSerializeErr(_))
+        ));
+
+        let expected = [
+            generate_j6_ipc_msg(
+                MsgType::Sync,
+                false,
+                K::MixedList(vec![K::Symbol(".api.lookup".into()), K::I64(7)]),
+            )
+            .unwrap(),
+            generate_j6_ipc_msg(
+                MsgType::Async,
+                false,
+                K::MixedList(vec![
+                    K::Symbol(".api.update".into()),
+                    K::Symbol("trade".into()),
+                ]),
+            )
+            .unwrap(),
+            generate_j6_ipc_msg(MsgType::Async, false, K::Symbol("status".into())).unwrap(),
+        ]
+        .concat();
+        assert_eq!(*output.lock().unwrap(), expected);
     }
 
     #[test]
