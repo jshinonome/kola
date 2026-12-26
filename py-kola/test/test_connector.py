@@ -14,6 +14,24 @@ def test_async_call_propagates_connection_error():
 
 
 @pytest.mark.parametrize("method", ["sync", "asyn"])
+@pytest.mark.parametrize("default_as_symbol", [False, True])
+def test_request_can_override_connection_symbol_default(method, default_as_symbol):
+    conn = Q("localhost", 5000, first_arg_as_symbol=default_as_symbol)
+    conn.q = Mock()
+    send = getattr(conn, method)
+
+    send("lookup", 7)
+    send("lookup", 7, as_symbol=not default_as_symbol)
+    send("lookup", 7)
+
+    assert getattr(conn.q, method).call_args_list == [
+        call("lookup", 7, as_symbol=default_as_symbol),
+        call("lookup", 7, as_symbol=not default_as_symbol),
+        call("lookup", 7, as_symbol=default_as_symbol),
+    ]
+
+
+@pytest.mark.parametrize("method", ["sync", "asyn"])
 @pytest.mark.parametrize("as_symbol", [False, True])
 def test_does_not_replay_query_after_an_io_error(method, as_symbol, monkeypatch):
     conn = Q("localhost", 5000, retries=2)

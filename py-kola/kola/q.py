@@ -24,6 +24,8 @@ class Q(object):
         retries: int = 0,
         timeout: int = 0,
         max_message_bytes: int = 256 * 1024 * 1024,
+        *,
+        first_arg_as_symbol: bool = False,
     ):
         if not user:
             try:
@@ -36,6 +38,7 @@ class Q(object):
         self.port = port
         self.user = user
         self.retries = retries
+        self._first_arg_as_symbol = first_arg_as_symbol
         self.q = KolaConnector(
             host, port, user, passwd, enable_tls, timeout, 5, max_message_bytes
         )
@@ -63,13 +66,17 @@ class Q(object):
                 time.sleep(delay)
                 attempt += 1
 
-    def sync(self, expr: str, *args, as_symbol: bool = False) -> Any:
+    def sync(self, expr: str, *args, as_symbol: bool | None = None) -> Any:
+        if as_symbol is None:
+            as_symbol = self._first_arg_as_symbol
         if self.retries > 0:
             self._retry_io(self.connect)
         # A lost response doesn't tell us whether q executed the request.
         return self.q.sync(expr, *args, as_symbol=as_symbol)
 
-    def asyn(self, expr: str, *args, as_symbol: bool = False) -> None:
+    def asyn(self, expr: str, *args, as_symbol: bool | None = None) -> None:
+        if as_symbol is None:
+            as_symbol = self._first_arg_as_symbol
         if self.retries > 0:
             self._retry_io(self.connect)
         self.q.asyn(expr, *args, as_symbol=as_symbol)

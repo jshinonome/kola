@@ -44,6 +44,7 @@ conn = kola.Q('localhost', 1800, enable_tls=True, retries=3, timeout=30)
 | `retries`           | `int`  | `0`         | Additional connection or receive attempts with exponential backoff                        |
 | `timeout`           | `int`  | `0`         | Connection timeout in seconds (0 = no timeout)                                            |
 | `max_message_bytes` | `int`  | `268435456` | Limit in bytes for a received IPC frame, its decompressed size, and queued async messages |
+| `first_arg_as_symbol` | `bool` | `False`     | Send the first argument of `sync()` and `asyn()` as a q symbol by default                  |
 
 Connection retries happen before sending queries. A query is submitted once, even if its reply is lost.
 
@@ -94,9 +95,19 @@ conn.sync(".api.lookup", "trade", as_symbol=True)
 conn.asyn("upsert", "trade", pl_df, as_symbol=True)
 ```
 
+Set `first_arg_as_symbol=True` on `Q` to send the first argument (`expr`) of
+`sync()` and `asyn()` as a q symbol by default. Pass `as_symbol=False` on a
+single call to send a text query or lambda.
+
+```python
+conn = kola.Q("localhost", 1800, first_arg_as_symbol=True)
+conn.sync(".api.lookup", "trade")
+conn.asyn("upsert", "trade", pl_df)
+conn.sync("1+1", as_symbol=False)
+```
+
 With arguments, the symbol is the first item in the IPC list. Without
-arguments, the payload is the symbol atom itself. The default is
-`as_symbol=False` for text queries and lambdas.
+arguments, the payload is the symbol atom itself.
 
 ### Send DataFrame
 
