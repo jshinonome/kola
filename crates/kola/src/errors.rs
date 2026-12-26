@@ -15,6 +15,14 @@ pub enum KolaError {
     #[error("{0:?}")]
     DeserializationErr(String),
 
+    #[error("Failed to deserialize column {name:?} (index {index}) - {source}")]
+    ColumnDeserializationErr {
+        name: String,
+        index: usize,
+        #[source]
+        source: Box<KolaError>,
+    },
+
     #[error("{0:?}")]
     Err(String),
 

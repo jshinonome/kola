@@ -208,6 +208,12 @@ def test_error(q):
         q.sync('"()!()"', {})
 
 
+def test_mixed_column_error_includes_column_name_and_type(q):
+    conn = Q(q.host, q.port)
+    with pytest.raises(KolaError, match=r'column "price" \(index 1\).*k type 247'):
+        conn.sync("([]sym:`a`b;price:(1.5;`missing))")
+
+
 def test_auto_connect(q):
     q.disconnect()
     q.sync(".z.p")

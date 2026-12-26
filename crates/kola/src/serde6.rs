@@ -15,7 +15,9 @@ use polars_arrow::legacy::kernels::set::set_at_nulls;
 use polars_arrow::types::NativeType;
 use polars_arrow::{array::Utf8Array, offset::OffsetsBuffer};
 use polars_buffer::Buffer;
-use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::prelude::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+};
 use std::cmp::min;
 use std::io::Write;
 use std::mem::MaybeUninit;
@@ -356,45 +358,39 @@ fn deserialize_value(
                 return Err(decode_error("Expected an IPC list of table columns"));
             }
             let (column_count, start) = read_list_header(vec, *pos)?;
-            if column_count != symbols.len() || column_count > (vec.len() - start) / 6 {
+            if column_count != symbols.len() {
                 return Err(decode_error("Invalid IPC table column count"));
             }
+            let column_error = |index, source| KolaError::ColumnDeserializationErr {
+                name: symbols.get(index).unwrap_or_default().to_owned(),
+                index,
+                source: Box::new(source),
+            };
             *pos = start;
-            let columns_start = *pos;
-            let mut k_types = Vec::with_capacity(symbols.len());
-            let mut sources = Vec::with_capacity(symbols.len());
-            for _ in 0..symbols.len() {
-                let k_type = read_type(vec, pos)?;
-                if !allow_guids && k_type == 2 {
-                    return Err(decode_error("GUIDs require IPC capability 3 or higher"));
-                }
-                let end_pos = calculate_array_end_index(vec, *pos, k_type)?;
-                k_types.push(k_type);
-                sources.push(&vec[*pos..end_pos]);
-                *pos = end_pos;
+            // Bound allocation by the available headers, but identify the truncated column.
+            let mut sources = Vec::with_capacity(column_count.min((vec.len() - start) / 6));
+            for index in 0..column_count {
+                let source = read_column_source(vec, pos, allow_guids)
+                    .map_err(|err| column_error(index, err))?;
+                sources.push(source);
             }
 
-            let decode_column = |(bytes, k_type): (&&[u8], u8)| {
-                Series::try_from(deserialize_series(bytes, k_type, true)?)
+            let decode_column = |index: usize| -> Result<Column, KolaError> {
+                let (k_type, bytes) = sources[index];
+                let mut series = deserialize_series(bytes, k_type, true)
+                    .and_then(Series::try_from)
+                    .map_err(|err| column_error(index, err))?;
+                series.rename(symbols.get(index).unwrap_or_default().into());
+                Ok(series.into())
             };
-            let columns: Vec<Series> = if use_parallel_columns(sources.len(), *pos - columns_start)
-            {
-                sources
-                    .par_iter()
-                    .zip(k_types)
+            let columns = if use_parallel_columns(column_count, *pos - start) {
+                (0..column_count)
+                    .into_par_iter()
                     .map(decode_column)
                     .collect::<Result<Vec<_>, _>>()
             } else {
-                sources.iter().zip(k_types).map(decode_column).collect()
+                (0..column_count).map(decode_column).collect()
             }?;
-            let columns = columns
-                .into_iter()
-                .zip(symbols.iter())
-                .map(|(mut series, name)| {
-                    series.rename(name.unwrap_or("").into());
-                    series.into()
-                })
-                .collect();
             Ok(K::DataFrame(
                 DataFrame::new_infer_height(columns).map_err(decode_error)?,
             ))
@@ -533,6 +529,21 @@ fn calculate_array_end_index(vec: &[u8], start_pos: usize, k_type: u8) -> Result
             _ => Err(KolaError::NotSupportedKListErr(k_type)),
         },
     }
+}
+
+fn read_column_source<'a>(
+    vec: &'a [u8],
+    pos: &mut usize,
+    allow_guids: bool,
+) -> Result<(u8, &'a [u8]), KolaError> {
+    let k_type = read_type(vec, pos)?;
+    if !allow_guids && k_type == 2 {
+        return Err(decode_error("GUIDs require IPC capability 3 or higher"));
+    }
+    let end = calculate_array_end_index(vec, *pos, k_type)?;
+    let bytes = &vec[*pos..end];
+    *pos = end;
+    Ok((k_type, bytes))
 }
 
 fn use_parallel_columns(count: usize, bytes: usize) -> bool {
@@ -3313,13 +3324,33 @@ mod tests {
             1, 0, 0, 0,
         ]
         .to_vec();
-        assert!(deserialize(&month_table, &mut 0, false).is_err());
+        assert!(matches!(
+            deserialize(&month_table, &mut 0, false),
+            Err(KolaError::ColumnDeserializationErr { name, index: 0, source })
+                if name == "a" && matches!(*source, KolaError::NotSupportedKListErr(13))
+        ));
         // enumerated symbol column
         let enum_table = [
             98, 0, 99, 11, 0, 1, 0, 0, 0, 97, 0, 0, 0, 1, 0, 0, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ]
         .to_vec();
-        assert!(deserialize(&enum_table, &mut 0, false).is_err());
+        assert!(matches!(
+            deserialize(&enum_table, &mut 0, false),
+            Err(KolaError::ColumnDeserializationErr { name, index: 0, source })
+                if name == "a" && matches!(*source, KolaError::NotSupportedKListErr(20))
+        ));
+    }
+
+    #[test]
+    fn truncated_column_header_reports_the_missing_column() {
+        let table = [
+            98, 0, 99, 11, 0, 2, 0, 0, 0, b'a', 0, b'b', 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0,
+        ];
+        assert!(matches!(
+            deserialize(&table, &mut 0, false),
+            Err(KolaError::ColumnDeserializationErr { name, index: 1, source })
+                if name == "b" && matches!(*source, KolaError::DeserializationErr(_))
+        ));
     }
 
     #[test]
